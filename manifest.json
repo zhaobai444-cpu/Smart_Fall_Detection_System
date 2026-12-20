@@ -1,0 +1,19 @@
+{
+  "name": "智能防跌系統｜智慧守護健康",
+  "short_name": "智能防跌",
+  "description": "智慧守護健康的防跌監測系統",
+  "lang": "zh-TW",
+  "start_url": "./",
+  "scope": "./",
+  "display": "fullscreen",
+  "background_color": "#061329",
+  "theme_color": "#061329",
+  "icons": [
+    {
+      "src": "./icons/app-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

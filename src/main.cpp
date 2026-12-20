@@ -801,6 +801,7 @@ void startBleServer() {
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
   bleLogCharacteristic->addDescriptor(new BLE2902());
   service->start();
+  pinMode(CLEAR_BUTTON_PIN, INPUT_PULLUP);
   bleStarted = true;
   updateBleData();
   Serial.println(F("BLE 服務已初始化。"));
@@ -1078,6 +1079,9 @@ SPLASH_WALK_IN_MS + SPLASH_WALK_IN_PLACE_MS +
 SPLASH_WALK_OUT_MS + DISPLAY_FRAME_INTERVAL_MS) {
 gpsSearchStartedAt = now;
 setOledScene(OledScene::GpsSearching);
+if (!bleStarted) {
+  startBleServer(); // 進入等待 GPS 定位畫面時立即開啟藍牙服務
+}
 }
 break;
 case OledScene::GpsSearching:
@@ -2561,7 +2565,7 @@ if (sensorTaskStarted) {
 }
 wifiTestButtonQueue = xQueueCreate(8, sizeof(WifiTestButtonAction));
 if (wifiTestButtonQueue != nullptr) {
-  xTaskCreatePinnedToCore(wifiTestButtonTask, "BtnTask", 4096, nullptr, 1,
+  xTaskCreatePinnedToCore(wifiTestButtonTask, "BtnTask", 4096, nullptr, 2,
                           nullptr, 1);
 }
 wifiTestLanguageSelection = static_cast<uint8_t>(TftDisplay::currentLanguage());

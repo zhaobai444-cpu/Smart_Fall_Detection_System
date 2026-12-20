@@ -1,4 +1,4 @@
-const CACHE_NAME = 'smart-fall-static-v3';
+const CACHE_NAME = 'smart-fall-static-v4';
 const APP_SHELL = [
   './',
   './index.html',

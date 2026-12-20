@@ -1464,8 +1464,6 @@ enum class WifiTestView : uint8_t {
   Connecting,
   Home,
   Menu,
-  MapType,
-  Map,
   Weather,
   Alarm,
   AlarmEditor,
@@ -1473,16 +1471,10 @@ enum class WifiTestView : uint8_t {
   LanguageConfirm
 };
 WifiTestView wifiTestView = WifiTestView::Connecting;
-constexpr uint8_t WIFI_TEST_MENU_ITEM_COUNT = 4;
+constexpr uint8_t WIFI_TEST_MENU_ITEM_COUNT = 3;
 constexpr uint8_t WIFI_TEST_ALARM_COUNT = TftDisplay::ALARM_COUNT;
 TftDisplay::WeatherPage wifiTestWeatherPage =
     TftDisplay::WeatherPage::Current;
-constexpr OsmMap::MapType WIFI_TEST_MAP_TYPES[] = {
-    OsmMap::MapType::OpenStreetMap,
-    OsmMap::MapType::Rudy};
-constexpr uint8_t WIFI_TEST_MAP_TYPE_COUNT =
-    sizeof(WIFI_TEST_MAP_TYPES) / sizeof(WIFI_TEST_MAP_TYPES[0]);
-uint8_t wifiTestMapTypeSelection = 0;
 
 uint8_t daysInMonth(uint16_t year, uint8_t month) {
   static const uint8_t DAYS[] = {31, 28, 31, 30, 31, 30,
@@ -2003,9 +1995,7 @@ void handleWifiTestLongPress() {
     wifiTestViewStartedAt = millis();
     forceWifiTestRedraw = true;
     return;
-  } else if (wifiTestView == WifiTestView::Menu ||
-             wifiTestView == WifiTestView::MapType ||
-             wifiTestView == WifiTestView::Map) {
+  } else if (wifiTestView == WifiTestView::Menu) {
     wifiTestView = WifiTestView::Home;
   } else {
     return;
@@ -2026,9 +2016,6 @@ void handleWifiTestShortClick() {
   } else if (wifiTestView == WifiTestView::Menu) {
     wifiTestMenuSelection =
         (wifiTestMenuSelection + 1) % WIFI_TEST_MENU_ITEM_COUNT;
-  } else if (wifiTestView == WifiTestView::MapType) {
-    wifiTestMapTypeSelection =
-        (wifiTestMapTypeSelection + 1) % WIFI_TEST_MAP_TYPE_COUNT;
   } else if (wifiTestView == WifiTestView::Weather) {
     const uint8_t nextPage =
         (static_cast<uint8_t>(wifiTestWeatherPage) + 1) % 3;
@@ -2067,20 +2054,16 @@ void handleWifiTestDoubleClick() {
     confirmWifiTestAlarmField();
   } else if (wifiTestView == WifiTestView::Menu &&
              wifiTestMenuSelection == 0) {
-    wifiTestView = WifiTestView::MapType;
-    Serial.println(F("雙擊：選擇地圖類型；短按切換，雙擊載入。"));
-  } else if (wifiTestView == WifiTestView::Menu &&
-             wifiTestMenuSelection == 1) {
     wifiTestView = WifiTestView::Weather;
     wifiTestWeatherPage = TftDisplay::WeatherPage::Current;
     Serial.println(F("雙擊：開啟天氣；短按切換資訊頁，雙擊更新。"));
   } else if (wifiTestView == WifiTestView::Menu &&
-             wifiTestMenuSelection == 2) {
+             wifiTestMenuSelection == 1) {
     wifiTestLanguageSelection =
         static_cast<uint8_t>(TftDisplay::currentLanguage());
     wifiTestView = WifiTestView::Language;
   } else if (wifiTestView == WifiTestView::Menu &&
-             wifiTestMenuSelection == 3) {
+             wifiTestMenuSelection == 2) {
     wifiTestView = WifiTestView::Alarm;
   } else if (wifiTestView == WifiTestView::Alarm) {
     if (wifiTestAlarms[wifiTestAlarmSelection].configured) {
@@ -2109,11 +2092,6 @@ void handleWifiTestDoubleClick() {
           static_cast<TftDisplay::Language>(wifiTestLanguageSelection));
     }
     wifiTestView = WifiTestView::Language;
-  } else if (wifiTestView == WifiTestView::MapType) {
-    wifiTestView = WifiTestView::Map;
-    Serial.printf("雙擊：載入%s地圖。\n",
-                  OsmMap::mapTypeName(
-                      WIFI_TEST_MAP_TYPES[wifiTestMapTypeSelection]));
   } else if (wifiTestView == WifiTestView::Weather) {
     pendingWeatherRefresh.store(true);
     Serial.println(F("雙擊：要求立即更新天氣。"));
@@ -2353,7 +2331,7 @@ void loop() {
       wifiTestHomeReady = true;
       wifiTestView = WifiTestView::Home;
       wifiTestViewStartedAt = millis();
-      Serial.println(F("三聲提示完成，進入手錶主頁；地圖尚未初始化。"));
+      Serial.println(F("三聲提示完成，進入手錶主頁。"));
     }
   }
 
@@ -2366,7 +2344,7 @@ void loop() {
                    "https://cloudflare.com");
       wifiTestTimeSyncStarted = true;
       wifiTestTimeSyncStartedAt = millis();
-      Serial.println(F("地圖測試：正在同步台灣網路時間 (UTC+8)。"));
+      Serial.println(F("手錶測試：正在同步台灣網路時間 (UTC+8)。"));
     }
     if (!wifiTestTimeSynchronized) {
       struct tm timeInfo;
@@ -2375,7 +2353,7 @@ void loop() {
            syncHttpFallbackTime())) {
         wifiTestTimeSynchronized = true;
         wifiTestTimeHasEverSynchronized = true;
-        Serial.println(F("地圖測試：台灣網路時間同步完成。"));
+        Serial.println(F("手錶測試：台灣網路時間同步完成。"));
       }
     }
   }
@@ -2386,7 +2364,6 @@ void loop() {
   if (wifiTestView != WifiTestView::Connecting) {
     static WifiTestView lastRenderedView = WifiTestView::Connecting;
     static uint8_t lastRenderedMenu = 255;
-    static uint8_t lastRenderedMap = 255;
     static uint8_t lastRenderedLanguage = 255;
     static uint8_t lastRenderedLanguageConfirm = 255;
     static TftDisplay::WeatherPage lastRenderedWeatherPage =
@@ -2405,7 +2382,6 @@ void loop() {
         const bool viewChanged = forceWifiTestRedraw ||
                              (wifiTestView != lastRenderedView) ||
                              (wifiTestMenuSelection != lastRenderedMenu) ||
-                             (wifiTestMapTypeSelection != lastRenderedMap) ||
                              (wifiTestLanguageSelection !=
                               lastRenderedLanguage) ||
                              (wifiTestLanguageConfirmSelection !=
@@ -2459,7 +2435,6 @@ void loop() {
       forceWifiTestRedraw = false;
       lastRenderedView = wifiTestView;
       lastRenderedMenu = wifiTestMenuSelection;
-      lastRenderedMap = wifiTestMapTypeSelection;
       lastRenderedLanguage = wifiTestLanguageSelection;
       lastRenderedLanguageConfirm = wifiTestLanguageConfirmSelection;
       lastRenderedWeatherPage = wifiTestWeatherPage;
@@ -2504,19 +2479,13 @@ void loop() {
       state.languageConfirmSelection = wifiTestLanguageConfirmSelection;
       state.weatherPage = wifiTestWeatherPage;
       state.weather = getWeatherReading();
-      state.mapType = WIFI_TEST_MAP_TYPES[wifiTestMapTypeSelection];
-      state.mapTypeSelection = wifiTestMapTypeSelection;
       TftDisplay::DisplayScene scene = TftDisplay::DisplayScene::Home;
       if (wifiTestView == WifiTestView::Menu) {
         scene = TftDisplay::DisplayScene::FunctionMenu;
-      } else if (wifiTestView == WifiTestView::MapType) {
-        scene = TftDisplay::DisplayScene::MapTypeMenu;
       } else if (wifiTestView == WifiTestView::Language) {
         scene = TftDisplay::DisplayScene::LanguageMenu;
       } else if (wifiTestView == WifiTestView::LanguageConfirm) {
         scene = TftDisplay::DisplayScene::LanguageConfirm;
-      } else if (wifiTestView == WifiTestView::Map) {
-        scene = TftDisplay::DisplayScene::MapDisplay;
       } else if (wifiTestView == WifiTestView::Weather) {
         scene = TftDisplay::DisplayScene::Weather;
       } else if (wifiTestView == WifiTestView::Alarm) {
@@ -2775,10 +2744,8 @@ if (wifiTestHomeReady) {
 
   OledScene targetScene = OledScene::Home;
   if (wifiTestView == WifiTestView::Menu) targetScene = OledScene::FunctionMenu;
-  else if (wifiTestView == WifiTestView::MapType) targetScene = OledScene::MapTypeMenu;
   else if (wifiTestView == WifiTestView::Language) targetScene = OledScene::LanguageMenu;
   else if (wifiTestView == WifiTestView::LanguageConfirm) targetScene = OledScene::LanguageConfirm;
-  else if (wifiTestView == WifiTestView::Map) targetScene = OledScene::MapDisplay;
   else if (wifiTestView == WifiTestView::Weather) targetScene = OledScene::Weather;
   else if (wifiTestView == WifiTestView::Alarm) targetScene = OledScene::AlarmClock;
   else if (wifiTestView == WifiTestView::AlarmEditor) targetScene = OledScene::AlarmEditor;
@@ -2815,8 +2782,6 @@ if (wifiTestHomeReady) {
     state.languageSelection = wifiTestLanguageSelection;
     state.languageConfirmSelection = wifiTestLanguageConfirmSelection;
     state.weatherPage = wifiTestWeatherPage;
-    state.mapType = WIFI_TEST_MAP_TYPES[wifiTestMapTypeSelection];
-    state.mapTypeSelection = wifiTestMapTypeSelection;
 
     TftDisplay::draw(oledScene, oledSceneStartedAt, gpsSearchStartedAt, state, forceWifiTestRedraw);
     forceWifiTestRedraw = false;

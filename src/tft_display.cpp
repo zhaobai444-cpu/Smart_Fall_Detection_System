@@ -13,7 +13,7 @@
 #include "osm_map.h"
 
 #ifndef OSM_MAP_ENABLED
-#define OSM_MAP_ENABLED 1
+#define OSM_MAP_ENABLED 0
 #endif
 
 namespace {
@@ -652,11 +652,10 @@ void drawFunctionMenu(const TftDisplay::FrameState &state, bool fullClear) {
   if (!redraw && !menuBounceActive) return;
   lastSelection = state.menuSelection;
   const String menuItems[] = {
-      String("01  ") + TftDisplay::text(activeLanguage, TftDisplay::TextId::Map),
-      String("02  ") + TftDisplay::text(activeLanguage, TftDisplay::TextId::Weather),
-      String("03  ") + TftDisplay::text(activeLanguage, TftDisplay::TextId::Language),
-      String("04  ") + TftDisplay::text(activeLanguage, TftDisplay::TextId::AlarmClock)};
-  constexpr int16_t CARD_Y[] = {23, 58, 93, 128};
+      String("01  ") + TftDisplay::text(activeLanguage, TftDisplay::TextId::Weather),
+      String("02  ") + TftDisplay::text(activeLanguage, TftDisplay::TextId::Language),
+      String("03  ") + TftDisplay::text(activeLanguage, TftDisplay::TextId::AlarmClock)};
+  constexpr int16_t CARD_Y[] = {33, 78, 123};
   if (redraw) {
     if (fullClear) {
       drawEmbeddedJpeg({FUNCTION_MENU_JPG, sizeof(FUNCTION_MENU_JPG)}, 0, 0);
@@ -666,7 +665,7 @@ void drawFunctionMenu(const TftDisplay::FrameState &state, bool fullClear) {
                                       TftDisplay::TextId::FunctionMenu),
                      6, 1, ST77XX_WHITE);
 
-    for (uint8_t index = 0; index < 4; ++index) {
+    for (uint8_t index = 0; index < 3; ++index) {
       drawMenuCard(menuItems[index], CARD_Y[index],
                    index == state.menuSelection);
     }

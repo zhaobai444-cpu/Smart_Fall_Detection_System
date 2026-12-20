@@ -1094,8 +1094,8 @@
         .profile-cancel-button { min-height: 40px; padding: 0 16px; border: 1px solid #dadce0; border-radius: 4px; background: #fff; color: #3c4043; font-size: 14px; cursor: pointer; }
         .profile-cancel-button[hidden] { display: none; }
         .bridge-actions { display: flex; align-items: center; justify-content: flex-start; gap: 12px; }
-        .bluetooth-device-picker { display: flex; gap: 8px; margin-top: 12px; }
-        .bluetooth-device-picker select {
+        .connection-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+        .connection-actions select {
             flex: 1;
             min-width: 0;
             min-height: 38px;
@@ -1106,7 +1106,7 @@
             color: #3c4043;
             font-size: 13px;
         }
-        .bluetooth-device-picker button {
+        .connection-actions button {
             min-height: 38px;
             padding: 0 12px;
             border: 1px solid #dadce0;
@@ -1117,7 +1117,7 @@
             font-weight: 500;
             cursor: pointer;
         }
-        .bluetooth-device-picker button:hover { background: #f6fafe; }
+        .connection-actions button:hover { background: #f6fafe; }
         .cloud-credentials { display: grid; gap: 10px; margin-top: 12px; }
         .cloud-credentials label { display: grid; gap: 5px; color: #3c4043; font-size: 13px; }
         .cloud-credentials input {
@@ -1514,15 +1514,15 @@
             .dashboard-mode .device-status-tile.is-safe span { color: #77e2b4; }
             .dashboard-mode .device-status-tile.is-alert span { color: #ff8994; }
             .dashboard-mode .location-button,
-            .dashboard-mode .bluetooth-device-picker button,
-            .dashboard-mode .bluetooth-device-picker select,
+            .dashboard-mode .connection-actions button,
+            .dashboard-mode .connection-actions select,
             .dashboard-mode .cloud-credentials input {
                 border-color: rgba(133, 171, 220, .24);
                 background: rgba(8, 18, 33, .78);
                 color: #dceaff;
             }
             .dashboard-mode .location-button:hover,
-            .dashboard-mode .bluetooth-device-picker button:hover { border-color: rgba(112, 190, 255, .55); background: rgba(30, 58, 93, .78); }
+            .dashboard-mode .connection-actions button:hover { border-color: rgba(112, 190, 255, .55); background: rgba(30, 58, 93, .78); }
             .dashboard-mode .cloud-credentials label { color: #c2d0e3; }
             .dashboard-mode .cloud-credentials input:focus { border-color: #69baff; outline-color: rgba(77, 170, 255, .24); }
             .dashboard-mode .aio-key-toggle,
@@ -1594,7 +1594,7 @@
                 .dashboard-mode .mi-container { gap: 12px; }
                 .dashboard-mode .app-bottom-nav { display: grid; }
                 .dashboard-mode #locationSection,
-                .dashboard-mode #bluetoothCard,
+                .dashboard-mode #cloudCard,
                 .dashboard-mode #sensorCard,
                 .dashboard-mode #statusCard { scroll-margin-top: 16px; }
                 .app-topbar { gap: 9px; padding: 3px 1px 14px; }
@@ -1946,50 +1946,37 @@
                 <p class="profile-summary" id="profileSummary"></p>
                 <button class="profile-edit-button" type="button" id="editProfileButton">編輯資料</button>
             </div>
-            <div class="mi-card" id="bluetoothCard">
-                <h3>📡 ESP32 藍牙連線</h3>
-                <div class="bridge-actions">
-                    <p id="bluetoothStatus" role="status">尚未連線</p>
-                </div>
-                <div class="bluetooth-device-picker">
-                    <select id="bluetoothDeviceList" aria-label="選擇已授權的 ESP32 裝置">
-                        <option value="">先選擇 ESP32 裝置</option>
-                    </select>
-                    <button type="button" id="chooseBluetoothDeviceButton">選擇裝置</button>
-                </div>
-                <button class="location-button" id="disconnectBluetoothButton" type="button" disabled>中斷藍牙連線</button>
-            </div>
             <div class="mi-card" id="cloudCard">
                 <h3>☁️ Adafruit IO 遠端連線</h3>
-                <p id="cloudStatus" role="status">尚未連線；可在不同網路透過雲端查看及控制 ESP32。</p>
+                <p id="cloudStatus" role="status">尚未連線；手機透過 Wi-Fi／網際網路連到 Adafruit IO，同步 ESP32 上傳的資料。本網站不使用藍牙。</p>
                 <p class="cloud-security-note">建立 fall-latitude、fall-longitude、fall-gps-valid、fall-alarm、fall-command 與 fall-accel-x-g、fall-accel-y-g、fall-accel-z-g feeds，以接收 GPS、跌倒警報與三軸加速度。地區名稱會將有效 GPS 座標送至 OpenStreetMap Nominatim 解析，詳細座標只在裝置回報有效定位時查詢。下方輸入 AIO 帳號／金鑰後按「連線雲端」。</p>
-                <form id="cloudCredentialForm" class="cloud-credentials" autocomplete="on">
+                <form id="cloudCredentialForm" class="cloud-credentials" autocomplete="off">
                     <label for="aioUsername">Adafruit IO 帳號</label>
-                    <input id="aioUsername" name="username" type="text" autocomplete="username" spellcheck="false" required>
+                    <input id="aioUsername" name="username" type="text" autocomplete="off" spellcheck="false" required>
                     <label for="aioKey">Adafruit IO 金鑰（AIO Key）</label>
                     <div class="aio-key-field">
-                        <input id="aioKey" name="password" type="password" autocomplete="current-password" spellcheck="false" required>
+                        <input id="aioKey" name="password" type="password" autocomplete="off" spellcheck="false" required>
                         <button class="aio-key-toggle" id="aioKeyToggle" type="button" aria-label="顯示 AIO Key" aria-pressed="false">顯示</button>
                     </div>
-                    <div class="bluetooth-device-picker">
+                    <div class="connection-actions">
                         <button type="submit" id="connectCloudButton">連線雲端</button>
                         <button type="button" id="disconnectCloudButton" disabled>中斷雲端</button>
+                        <button type="button" id="clearAioCredentialsButton">清除記住的帳號與金鑰</button>
                     </div>
                 </form>
-                <p class="cloud-security-note">成功連線後，瀏覽器會嘗試將帳號和金鑰交由瀏覽器密碼管理員保存；是否保存及下次自動填入，依瀏覽器設定而定。金鑰不會存進此網站的本機儲存空間。請勿在共用裝置保存，也不要分享金鑰。</p>
+                <p class="cloud-security-note">成功連線後，帳號與 AIO Key 會明文保存在此瀏覽器的本機儲存空間，下次登入網站後會自動填入並連線。資料不會因此上傳到 GitHub，但同一網站的程式碼可讀取這些資料；請只在自己的裝置使用，勿在共用裝置保存。按「清除記住的帳號與金鑰」可刪除。</p>
             </div>
             <div class="mi-card" id="serialMonitorCard">
                 <h3>🔌 ESP32 序列訊息</h3>
-                <p id="serialStatus" role="status">USB 序列埠可讀取完整訊息；ESP32 BLE 連線後，裝置日誌也會顯示在下方。</p>
-                <p class="card-subtitle" id="bleLogStatus" role="status">BLE 日誌：尚未連線</p>
-                <div class="bluetooth-device-picker">
+                <p id="serialStatus" role="status">USB 序列埠可讀取 ESP32 訊息；此監控僅供桌面瀏覽器除錯，不參與資料同步。</p>
+                <div class="connection-actions">
                     <button type="button" id="connectSerialButton">連接 ESP32 序列埠</button>
                     <button type="button" id="disconnectSerialButton" disabled>中斷連線</button>
                     <button type="button" id="clearSerialButton">清除訊息</button>
                 </div>
                 <p class="card-subtitle" id="latestMapMessage" role="status">最新地圖訊息：尚未收到</p>
                 <pre class="serial-monitor-output" id="serialOutput" role="log" aria-live="polite"></pre>
-                <p class="cloud-security-note">USB 序列埠需要最新版 Chrome／Edge 桌面版；BLE 日誌則會在 ESP32 藍牙連線後直接加入同一個訊息視窗。若 USB 連線失敗，請先關閉 PlatformIO Monitor，避免它占用同一個 COM 埠。</p>
+                <p class="cloud-security-note">USB 序列埠需要最新版 Chrome／Edge 桌面版。若 USB 連線失敗，請先關閉 PlatformIO Monitor，避免它占用同一個 COM 埠。</p>
             </div>
             <div class="mi-card">
                 <h3>📡 裝置即時狀態</h3>
@@ -1999,8 +1986,8 @@
                         <span id="gpsStatusValue">等待定位</span>
                     </div>
                     <div class="device-status-tile" id="wifiStatusTile">
-                        <strong>ESP32 Wi-Fi</strong>
-                        <span id="wifiStatusValue">等待裝置回報</span>
+                        <strong>手機雲端連線</strong>
+                        <span id="wifiStatusValue">尚未連線</span>
                     </div>
                     <div class="device-status-tile" id="alarmStatusTile">
                         <strong>跌倒警報</strong>
@@ -2054,7 +2041,7 @@
         <button type="button" data-app-target="locationSection" class="is-active" aria-current="location">
             <span aria-hidden="true">⌖</span><small>位置</small>
         </button>
-        <button type="button" data-app-target="bluetoothCard">
+        <button type="button" data-app-target="cloudCard">
             <span aria-hidden="true">↔</span><small>連線</small>
         </button>
         <button type="button" data-app-target="sensorCard">
@@ -3667,7 +3654,7 @@ function showDashboard(profile) {
     playUiSound('success');
     initializeLocationMap();
     startPhoneLocationTracking();
-    refreshAuthorizedBluetoothDevices();
+    autoConnectAio();
     requestAnimationFrame(renderAccelerationChart);
     if (locationMap) {
         requestAnimationFrame(() => locationMap.invalidateSize());
@@ -3887,10 +3874,6 @@ document.getElementById('editProfileButton').addEventListener('click', () => {
     document.getElementById('mainPanel').classList.remove('dashboard-mode');
 });
 
-const BLE_SERVICE_UUID = '8fafc201-1fb5-459e-8fcc-c5c9c331914b';
-const BLE_DATA_UUID = '8fafc202-1fb5-459e-8fcc-c5c9c331914b';
-const BLE_COMMAND_UUID = '8fafc203-1fb5-459e-8fcc-c5c9c331914b';
-const BLE_LOG_UUID = '8fafc204-1fb5-459e-8fcc-c5c9c331914b';
 const defaultMapCenter = [23.6978, 120.9605];
 const geolocationOptions = { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 };
 let locationMap = null;
@@ -3908,15 +3891,9 @@ let phoneLocationWatchId = null;
 let locationMapHasCentered = false;
 let locationMapHasFitLocations = false;
 let streetViewPickMode = false;
-let bleDevice = null;
-let authorizedBleDevices = [];
-let bleDataCharacteristic = null;
-let bleCommandCharacteristic = null;
-let bleConnecting = false;
-let bleLogDecoder = new TextDecoder('utf-8');
-let pendingBleDisconnect = null;
 let cloudSession = null;
 let cloudPollTimer = null;
+let aioAutoConnectStarted = false;
 let serialPort = null;
 let serialReader = null;
 let serialReadTask = null;
@@ -3933,6 +3910,8 @@ const AIO_FEEDS = {
     accelZ: 'fall-accel-z-g',
     command: 'fall-command'
 };
+const AIO_USERNAME_STORAGE_KEY = 'smartFall.aioUsername';
+const AIO_KEY_STORAGE_KEY = 'smartFall.aioKey';
 
 function isValidCoordinate(lat, lng) {
     return Number.isFinite(lat) && Number.isFinite(lng)
@@ -4110,7 +4089,7 @@ function updateGyroscopeReadings(data) {
     } else if (axes.every(Number.isFinite) && Number.isFinite(data.temperature)) {
         status.textContent = `角速度與溫度資料已更新｜${new Date().toLocaleTimeString('zh-TW')}`;
     } else {
-        status.textContent = '等待 MPU6050 角速度與溫度資料；透過 BLE 可接收完整即時讀值。';
+        status.textContent = 'Adafruit IO 雲端目前只提供三軸加速度，沒有角速度與溫度 feeds。';
     }
 }
 
@@ -4382,103 +4361,14 @@ function requestPhoneLocation() {
     );
 }
 
-function setBluetoothStatus(message, connected = false, isError = false) {
-    const status = document.getElementById('bluetoothStatus');
-    const previousState = status.dataset.state;
-    status.textContent = message;
-    status.style.color = isError ? '#ff8b95' : (connected ? '#73dfb0' : '#adbad0');
-    status.dataset.state = connected ? 'connected' : isError ? 'error' : 'disconnected';
-    if (isError && previousState !== 'error') playUiSound('error');
-    else if (connected && previousState !== 'connected') playUiSound('connect');
-    else if (!connected && previousState === 'connected') playUiSound('disconnect');
-    updateCommandButtonState();
-    updateBluetoothControls();
-}
-
-function isBleConnected() {
-    return Boolean(bleDevice && bleDevice.gatt && bleDevice.gatt.connected && bleCommandCharacteristic);
-}
-
 function updateCommandButtonState() {
-    const canSendCommand = isBleConnected() || Boolean(cloudSession);
-    document.getElementById('clearAlarmButton').disabled = !canSendCommand;
-}
-
-function updateBluetoothControls() {
-    const connected = isBleConnected();
-    document.getElementById('chooseBluetoothDeviceButton').textContent =
-        connected ? '已連線・更換裝置' : '選擇裝置';
-    document.getElementById('disconnectBluetoothButton').disabled =
-        !connected || bleConnecting;
-}
-
-function setBleLogStatus(message, connected = false, isError = false) {
-    const status = document.getElementById('bleLogStatus');
-    status.textContent = message;
-    status.style.color = isError ? '#ff8b95' : (connected ? '#73dfb0' : '#adbad0');
-}
-
-function renderAuthorizedBluetoothDevices(selectedDeviceId = '') {
-    const list = document.getElementById('bluetoothDeviceList');
-    const selectedId = selectedDeviceId || list.value;
-    list.replaceChildren(new Option('先選擇 ESP32 裝置', ''));
-    authorizedBleDevices.forEach(device => {
-        const label = device.name || `ESP32 (${device.id.slice(0, 8)})`;
-        list.add(new Option(label, device.id));
-    });
-    if (authorizedBleDevices.some(device => device.id === selectedId)) {
-        list.value = selectedId;
-    }
-}
-
-async function refreshAuthorizedBluetoothDevices() {
-    if (!navigator.bluetooth || typeof navigator.bluetooth.getDevices !== 'function') return;
-    try {
-        const devices = await navigator.bluetooth.getDevices();
-        const deviceById = new Map(authorizedBleDevices.map(device => [device.id, device]));
-        devices
-            .filter(device => device.name === 'ESP32_Fall_Monitor')
-            .forEach(device => deviceById.set(device.id, device));
-        authorizedBleDevices = [...deviceById.values()];
-        renderAuthorizedBluetoothDevices();
-    } catch (error) {
-        console.error('無法讀取已授權的藍牙裝置清單。', error);
-        setBluetoothStatus('讀取已授權裝置清單失敗；仍可按「選擇裝置」重新選取。', false, true);
-    }
-}
-
-async function chooseBluetoothDevice() {
-    if (!window.isSecureContext) {
-        setBluetoothStatus('藍牙裝置選擇需要 HTTPS 或 localhost 網頁。', false, true);
-        return null;
-    }
-    if (!navigator.bluetooth) {
-        setBluetoothStatus('此瀏覽器不支援 Web Bluetooth，請使用最新版 Chrome 或 Edge。', false, true);
-        return null;
-    }
-
-    try {
-        const selectedDevice = await navigator.bluetooth.requestDevice({
-            filters: [
-                { name: 'ESP32_Fall_Monitor' },
-                { services: [BLE_SERVICE_UUID] }
-            ],
-            optionalServices: [BLE_SERVICE_UUID]
-        });
-        if (!authorizedBleDevices.some(device => device.id === selectedDevice.id)) {
-            authorizedBleDevices.push(selectedDevice);
-        }
-        renderAuthorizedBluetoothDevices(selectedDevice.id);
-        return selectedDevice;
-    } catch (error) {
-        if (error.name === 'NotFoundError') {
-            setBluetoothStatus('未選到符合條件的 ESP32；若清單沒有裝置，請確認 ESP32 已上電並正在廣播。', false, true);
-            return null;
-        }
-        console.error('選擇 ESP32 BLE 裝置失敗。', error);
-        setBluetoothStatus(`裝置選擇失敗：${error.message || '請確認裝置已開機且正在廣播。'}`, false, true);
-        return null;
-    }
+    document.getElementById('clearAlarmButton').disabled = !cloudSession;
+    const cloudStatusValue = document.getElementById('wifiStatusValue');
+    cloudStatusValue.textContent = cloudSession
+        ? '已連線至 Adafruit IO'
+        : '尚未連線';
+    document.getElementById('wifiStatusTile').className =
+        `device-status-tile ${cloudSession ? 'is-safe' : ''}`;
 }
 
 function renderDeviceStatus(data) {
@@ -4489,7 +4379,7 @@ function renderDeviceStatus(data) {
     const hasGps = data.gpsValid === true && isValidCoordinate(data.lat, data.lng);
     const livePill = document.getElementById('appLivePill');
     const isAlert = data.fall === true;
-    const isConnected = isBleConnected() || Boolean(cloudSession) || data.wifiConnected === true;
+    const isConnected = Boolean(cloudSession);
     livePill.classList.toggle('is-alert', isAlert);
     livePill.classList.toggle('is-online', !isAlert && (hasGps || isConnected));
     livePill.textContent = isAlert
@@ -4514,29 +4404,8 @@ function renderDeviceStatus(data) {
     document.getElementById('gpsStatusTile').className =
         `device-status-tile ${hasGps ? 'is-safe' : ''}`;
     const wifiValue = document.getElementById('wifiStatusValue');
-    let wifiLabel = '韌體未回報 Wi-Fi 狀態';
-    let wifiClass = '';
-    if (Number.isInteger(data.wifiStatus)) {
-        const wifiStatusLabels = {
-            254: 'Wi-Fi 無線介面已停止',
-            0: '連線中',
-            1: '找不到 Wi-Fi',
-            2: 'Wi-Fi 掃描完成',
-            3: '已連線',
-            4: '連線失敗',
-            5: 'Wi-Fi 已中斷',
-            6: '尚未連線',
-            255: '尚未啟動'
-        };
-        const statusText = wifiStatusLabels[data.wifiStatus] || '未知狀態';
-        wifiLabel = `${statusText}（代碼 ${data.wifiStatus}）`;
-        if (data.wifiConnected) {
-            wifiLabel += Number.isFinite(data.wifiRssi) ? `｜${data.wifiRssi} dBm` : '';
-            wifiClass = 'is-safe';
-        } else if ([1, 4, 5, 254].includes(data.wifiStatus)) {
-            wifiClass = 'is-alert';
-        }
-    }
+    const wifiLabel = cloudSession ? '已連線至 Adafruit IO' : '尚未連線';
+    const wifiClass = cloudSession ? 'is-safe' : '';
     wifiValue.textContent = wifiLabel;
     document.getElementById('wifiStatusTile').className =
         `device-status-tile ${wifiClass}`;
@@ -4550,7 +4419,7 @@ function renderDeviceStatus(data) {
     const gpsDetail = !hasGps
         ? '等待定位'
         : '定位有效';
-    details.textContent = `Wi-Fi：${wifiLabel}｜GPS：${gpsDetail}｜跌倒警報：${!fallKnown ? '等待裝置回報' : data.fall ? '觸發' : '未觸發'}${mpuStatus}`;
+    details.textContent = `雲端：${wifiLabel}｜GPS：${gpsDetail}｜跌倒警報：${!fallKnown ? '等待裝置回報' : data.fall ? '觸發' : '未觸發'}${mpuStatus}`;
     statusText.textContent = !fallKnown
         ? '等待裝置回報警報狀態。'
         : data.fall
@@ -4561,197 +4430,6 @@ function renderDeviceStatus(data) {
     addressCard.className = `mi-card ${data.fall ? 'status-danger' : ''}`;
     updateAccelerationReadings(data);
     updateGyroscopeReadings(data);
-    updateBluetoothControls();
-}
-
-function handleBleNotification(event) {
-    const value = event.target.value;
-    if (!value || value.byteLength < 21) {
-        appendSerialOutput('[BLE] 收到格式不正確的感測資料。\n');
-        return;
-    }
-
-    const view = new DataView(value.buffer, value.byteOffset, value.byteLength);
-    const flags = view.getUint8(8);
-    const data = {
-        lat: view.getInt32(0, true) / 1000000,
-        lng: view.getInt32(4, true) / 1000000,
-        gpsValid: (flags & 0x01) !== 0,
-        fall: (flags & 0x02) !== 0,
-        mpuReady: value.byteLength >= 37 ? (flags & 0x04) !== 0 : true,
-        wifiConnected: value.byteLength >= 39 ? (flags & 0x08) !== 0 : null,
-        wifiStatus: value.byteLength >= 39 ? view.getUint8(37) : null,
-        wifiRssi: value.byteLength >= 39 ? view.getInt8(38) : null,
-        accelX: view.getFloat32(9, true),
-        accelY: view.getFloat32(13, true),
-        accelZ: view.getFloat32(17, true),
-        gyroX: value.byteLength >= 37 ? view.getFloat32(21, true) : null,
-        gyroY: value.byteLength >= 37 ? view.getFloat32(25, true) : null,
-        gyroZ: value.byteLength >= 37 ? view.getFloat32(29, true) : null,
-        temperature: value.byteLength >= 37 ? view.getFloat32(33, true) : null
-    };
-    if (value.byteLength >= 37 && (flags & 0x04) === 0) {
-        data.accelX = null;
-        data.accelY = null;
-        data.accelZ = null;
-        data.gyroX = null;
-        data.gyroY = null;
-        data.gyroZ = null;
-        data.temperature = null;
-    }
-    renderDeviceStatus(data);
-}
-
-function handleBleLogNotification(event) {
-    const value = event.target.value;
-    if (!value) return;
-    const text = bleLogDecoder.decode(
-        new Uint8Array(value.buffer, value.byteOffset, value.byteLength),
-        { stream: true }
-    );
-    if (text) appendSerialOutput(text);
-}
-
-function handleBleDisconnected(event) {
-    if (event.currentTarget !== bleDevice) return;
-    const disconnectState = pendingBleDisconnect || {
-        message: 'ESP32 藍牙連線已中斷。',
-        isError: true
-    };
-    pendingBleDisconnect = null;
-    bleDataCharacteristic = null;
-    bleCommandCharacteristic = null;
-    esp32Coordinates = null;
-    updateLocationMap();
-    updateAddressRegion(null);
-    setBluetoothStatus(disconnectState.message, false, disconnectState.isError);
-    setBleLogStatus('BLE 日誌：未連線', false, disconnectState.isError);
-    appendSerialOutput(`[BLE] ${disconnectState.message}\n`);
-    document.getElementById('deviceDetails').textContent = '重新連線後會繼續接收裝置資料。';
-    document.getElementById('miAddress').textContent = '裝置未連線，無法取得即時 GPS。';
-    document.getElementById('addressRegion').textContent = '等待 GPS 定位';
-    document.getElementById('gpsStatusValue').textContent = '等待定位';
-    document.getElementById('gpsStatusTile').className = 'device-status-tile';
-    document.getElementById('wifiStatusValue').textContent = '等待裝置回報';
-    document.getElementById('wifiStatusTile').className = 'device-status-tile';
-    document.getElementById('alarmStatusValue').textContent = '等待裝置回報';
-    document.getElementById('alarmStatusTile').className = 'device-status-tile';
-    document.getElementById('miStatus').textContent = 'ESP32 已中斷連線；重新連線後會繼續接收即時資料。';
-    document.getElementById('miStatus').style.color = '#adbad0';
-    const appLivePill = document.getElementById('appLivePill');
-    appLivePill.classList.remove('is-online', 'is-alert');
-    appLivePill.textContent = cloudSession ? '雲端同步' : '待連線';
-    if (cloudSession) appLivePill.classList.add('is-online');
-    lastSoundedFallState = null;
-    document.getElementById('statusCard').className = 'mi-card';
-    document.getElementById('addrCard').className = 'mi-card';
-    accelerationHistory.length = 0;
-    updateAccelerationReadings({});
-    updateGyroscopeReadings({});
-}
-
-async function connectToEsp32(selectedDevice) {
-    if (bleConnecting) return;
-    if (bleDevice && bleDevice.gatt && bleDevice.gatt.connected) {
-        if (!selectedDevice || selectedDevice.id === bleDevice.id) {
-            setBluetoothStatus('已連線至 ESP32_Fall_Monitor；即時資料接收中。', true);
-            return;
-        }
-        pendingBleDisconnect = null;
-        bleDevice.gatt.disconnect();
-    }
-    if (!window.isSecureContext) {
-        setBluetoothStatus('Web Bluetooth 需要 HTTPS 或 localhost 網頁。', false, true);
-        return;
-    }
-    if (!navigator.bluetooth) {
-        setBluetoothStatus('此瀏覽器不支援 Web Bluetooth，請使用最新版 Chrome 或 Edge。', false, true);
-        return;
-    }
-    bleConnecting = true;
-    pendingBleDisconnect = null;
-    const devicePicker = document.getElementById('bluetoothDeviceList');
-    const chooseButton = document.getElementById('chooseBluetoothDeviceButton');
-    devicePicker.disabled = true;
-    chooseButton.disabled = true;
-    try {
-        const deviceToConnect = selectedDevice || authorizedBleDevices.find(device => device.id === devicePicker.value);
-        if (!deviceToConnect) return;
-        setBluetoothStatus(`正在連線至 ${deviceToConnect.name || 'ESP32'}…`);
-        bleDevice = deviceToConnect;
-        bleDevice.removeEventListener('gattserverdisconnected', handleBleDisconnected);
-        bleDevice.addEventListener('gattserverdisconnected', handleBleDisconnected);
-        const server = await bleDevice.gatt.connect();
-        const service = await server.getPrimaryService(BLE_SERVICE_UUID);
-        bleDataCharacteristic = await service.getCharacteristic(BLE_DATA_UUID);
-        bleCommandCharacteristic = await service.getCharacteristic(BLE_COMMAND_UUID);
-        await bleDataCharacteristic.startNotifications();
-        let bleLogCharacteristic = null;
-        try {
-            bleLogCharacteristic = await service.getCharacteristic(BLE_LOG_UUID);
-        } catch (error) {
-            if (error.name !== 'NotFoundError') throw error;
-        }
-        if (bleLogCharacteristic) {
-            await bleLogCharacteristic.startNotifications();
-            bleLogCharacteristic.addEventListener('characteristicvaluechanged', handleBleLogNotification);
-            bleLogDecoder = new TextDecoder('utf-8');
-            setBleLogStatus('BLE 日誌：已連線，裝置訊息即時顯示於下方。', true);
-        } else {
-            setBleLogStatus('此韌體未提供 BLE 日誌特徵；即時感測資料仍可接收。');
-            appendSerialOutput('[BLE] 此韌體未提供日誌特徵；感測數據仍可即時接收。\n');
-        }
-        appendSerialOutput(`\n[BLE] 已連線至 ${deviceToConnect.name || 'ESP32'}；等待裝置訊息。\n`);
-
-        bleDataCharacteristic.addEventListener('characteristicvaluechanged', handleBleNotification);
-        const initialValue = await bleDataCharacteristic.readValue();
-        handleBleNotification({ target: { value: initialValue } });
-        setBluetoothStatus('已連線至 ESP32_Fall_Monitor；即時資料接收中。', true);
-    } catch (error) {
-        console.error('連線 ESP32 BLE 裝置失敗。', error);
-        const message = `BLE 連線失敗：${error.message || '請確認裝置已開機且正在廣播。'}`;
-        if (bleDevice && bleDevice.gatt && bleDevice.gatt.connected) {
-            pendingBleDisconnect = { message, isError: true };
-            bleDevice.gatt.disconnect();
-        } else {
-            bleDataCharacteristic = null;
-            bleCommandCharacteristic = null;
-            setBluetoothStatus(message, false, true);
-            setBleLogStatus('BLE 日誌：連線失敗', false, true);
-            appendSerialOutput(`[BLE] ${message}\n`);
-        }
-    } finally {
-        bleConnecting = false;
-        devicePicker.disabled = false;
-        chooseButton.disabled = false;
-        updateBluetoothControls();
-    }
-}
-
-function disconnectBluetoothDevice() {
-    if (!bleDevice || !bleDevice.gatt || !bleDevice.gatt.connected) {
-        setBluetoothStatus('目前沒有已連線的 ESP32 藍牙裝置。');
-        return;
-    }
-    pendingBleDisconnect = {
-        message: '已中斷 ESP32 藍牙連線。',
-        isError: false
-    };
-    setBluetoothStatus('正在中斷 ESP32 藍牙連線…');
-    bleDevice.gatt.disconnect();
-}
-
-async function chooseAndConnectBluetoothDevice() {
-    if (bleConnecting) return;
-    const selectedDevice = await chooseBluetoothDevice();
-    if (selectedDevice) await connectToEsp32(selectedDevice);
-}
-
-function connectSelectedBluetoothDevice() {
-    const selectedDevice = authorizedBleDevices.find(device =>
-        device.id === document.getElementById('bluetoothDeviceList').value
-    );
-    if (selectedDevice) connectToEsp32(selectedDevice);
 }
 
 async function requestAio(path, options = {}) {
@@ -4828,7 +4506,7 @@ async function fetchCloudStatus() {
     if (gpsValid && !isValidCoordinate(lat, lng)) {
         throw new Error('GPS 已標示有效，但雲端沒有有效的經緯度資料。');
     }
-    if (!isBleConnected()) renderDeviceStatus(data);
+    renderDeviceStatus(data);
 }
 
 async function refreshCloudStatus() {
@@ -4846,7 +4524,36 @@ async function refreshCloudStatus() {
     }
 }
 
-async function connectAio() {
+function restoreAioCredentials() {
+    try {
+        const username = localStorage.getItem(AIO_USERNAME_STORAGE_KEY);
+        const key = localStorage.getItem(AIO_KEY_STORAGE_KEY);
+        if (username && key) {
+            document.getElementById('aioUsername').value = username;
+            document.getElementById('aioKey').value = key;
+        } else if (username || key) {
+            const status = document.getElementById('cloudStatus');
+            status.textContent = '記住的雲端帳密不完整，請重新輸入並連線。';
+            status.style.color = '#ff8b95';
+        }
+    } catch (error) {
+        console.error('讀取已記住的 Adafruit IO 帳密失敗。', error);
+        const status = document.getElementById('cloudStatus');
+        status.textContent = '無法讀取本機記住的帳密；請手動輸入。';
+        status.style.color = '#ff8b95';
+    }
+}
+
+function autoConnectAio() {
+    if (aioAutoConnectStarted) return;
+    aioAutoConnectStarted = true;
+    if (document.getElementById('aioUsername').value &&
+        document.getElementById('aioKey').value) {
+        void connectAio(true);
+    }
+}
+
+async function connectAio(isAutomatic = false) {
     const username = document.getElementById('aioUsername').value.trim();
     const key = document.getElementById('aioKey').value.trim();
     const status = document.getElementById('cloudStatus');
@@ -4870,19 +4577,23 @@ async function connectAio() {
         status.textContent = '雲端已連線，ESP32 資料同步中。';
         status.style.color = '#73dfb0';
         document.getElementById('disconnectCloudButton').disabled = false;
-        await saveBrowserCredential(username, key);
-        document.getElementById('aioKey').value = '';
+        try {
+            localStorage.setItem(AIO_USERNAME_STORAGE_KEY, username);
+            localStorage.setItem(AIO_KEY_STORAGE_KEY, key);
+        } catch (error) {
+            console.error('儲存 Adafruit IO 帳密至本機失敗。', error);
+            status.textContent = '雲端已連線，但無法記住帳密；下次請手動輸入。';
+            status.style.color = '#ffd27a';
+        }
         cloudPollTimer = window.setInterval(refreshCloudStatus, 15000);
-        playUiSound('connect');
+        if (!isAutomatic) playUiSound('connect');
     } catch (error) {
         disconnectAio(false);
         status.textContent = `雲端連線失敗：${error.message}`;
         status.style.color = '#ff8b95';
-        if (!isBleConnected()) {
-            const livePill = document.getElementById('appLivePill');
-            livePill.classList.remove('is-online', 'is-alert');
-            livePill.textContent = '待連線';
-        }
+        const livePill = document.getElementById('appLivePill');
+        livePill.classList.remove('is-online', 'is-alert');
+        livePill.textContent = '待連線';
         playUiSound('error');
     } finally {
         document.getElementById('connectCloudButton').disabled = false;
@@ -4903,13 +4614,29 @@ function disconnectAio(updateStatus = true) {
         const status = document.getElementById('cloudStatus');
         status.textContent = '已中斷 Adafruit IO 連線。';
         status.style.color = '#adbad0';
-        if (!isBleConnected()) {
-            const livePill = document.getElementById('appLivePill');
-            livePill.classList.remove('is-online', 'is-alert');
-            livePill.textContent = '待連線';
-        }
+        const livePill = document.getElementById('appLivePill');
+        livePill.classList.remove('is-online', 'is-alert');
+        livePill.textContent = '待連線';
         if (wasConnected) playUiSound('disconnect');
     }
+}
+
+function clearRememberedAioCredentials() {
+    const status = document.getElementById('cloudStatus');
+    try {
+        localStorage.removeItem(AIO_USERNAME_STORAGE_KEY);
+        localStorage.removeItem(AIO_KEY_STORAGE_KEY);
+    } catch (error) {
+        console.error('清除本機記住的 Adafruit IO 帳密失敗。', error);
+        status.textContent = '清除記住的帳密失敗，請檢查瀏覽器儲存空間設定。';
+        status.style.color = '#ff8b95';
+        return;
+    }
+    disconnectAio(false);
+    document.getElementById('aioUsername').value = '';
+    document.getElementById('aioKey').value = '';
+    status.textContent = '已清除本機記住的帳號與金鑰，並中斷雲端連線。';
+    status.style.color = '#adbad0';
 }
 
 async function sendCloudCommand(command) {
@@ -4925,26 +4652,8 @@ async function sendCloudCommand(command) {
 }
 
 async function sendDeviceCommand(command) {
-    if (isBleConnected()) {
-        try {
-            const commandBytes = new TextEncoder().encode(command);
-            if (bleCommandCharacteristic.writeValueWithResponse) {
-                await bleCommandCharacteristic.writeValueWithResponse(commandBytes);
-            } else {
-                await bleCommandCharacteristic.writeValue(commandBytes);
-            }
-                    document.getElementById('miStatus').textContent = command === 'SOS'
-            ? '已透過雲端傳送 SOS 求救命令，等待 ESP32 回報。'
-            : '已透過雲端傳送解除警報命令，等待 ESP32 回報。';
-        } catch (error) {
-            console.error('傳送 ESP32 BLE 命令失敗。', error);
-            setBluetoothStatus(`命令傳送失敗：${error.message || '請重新連線後再試。'}`, false, true);
-        }
-        return;
-    }
-
     if (!cloudSession) {
-        document.getElementById('miStatus').textContent = '請先連接 ESP32 藍牙或 Adafruit IO 雲端。';
+        document.getElementById('miStatus').textContent = '請先連線 Adafruit IO 雲端。';
         return;
     }
     try {
@@ -5092,9 +4801,6 @@ async function disconnectSerialMonitor() {
     if (wasConnected) playUiSound('disconnect');
 }
 
-document.getElementById('chooseBluetoothDeviceButton').addEventListener('click', chooseAndConnectBluetoothDevice);
-document.getElementById('disconnectBluetoothButton').addEventListener('click', disconnectBluetoothDevice);
-document.getElementById('bluetoothDeviceList').addEventListener('change', connectSelectedBluetoothDevice);
 document.getElementById('locatePhoneButton').addEventListener('click', requestPhoneLocation);
 document.getElementById('cloudCredentialForm').addEventListener('submit', event => {
     event.preventDefault();
@@ -5110,12 +4816,14 @@ document.getElementById('aioKeyToggle').addEventListener('click', event => {
     toggleButton.setAttribute('aria-pressed', String(shouldShow));
 });
 document.getElementById('disconnectCloudButton').addEventListener('click', () => disconnectAio());
+document.getElementById('clearAioCredentialsButton').addEventListener('click', clearRememberedAioCredentials);
 document.getElementById('connectSerialButton').addEventListener('click', connectSerialMonitor);
 document.getElementById('disconnectSerialButton').addEventListener('click', disconnectSerialMonitor);
 document.getElementById('clearSerialButton').addEventListener('click', () => {
     document.getElementById('serialOutput').textContent = '';
 });
 document.getElementById('clearAlarmButton').addEventListener('click', () => sendDeviceCommand('CLEAR'));
+restoreAioCredentials();
 document.addEventListener('click', event => {
     if (!(event.target instanceof Element)) return;
     const control = event.target.closest('button, a, input, select, textarea, summary, [role="button"]');

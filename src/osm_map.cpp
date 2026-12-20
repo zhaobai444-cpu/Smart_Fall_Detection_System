@@ -575,7 +575,7 @@ bool downloadTile(TileLayer layer, uint8_t zoom, int32_t x, int32_t y,
     currentError = 2;
     return false;
   }
-    if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 52000) {
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 36000) {
     Serial.printf("[OSM] 連續記憶體不足 (%u B)，延後下載避免重啟。\n",
                   static_cast<unsigned>(
                       heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));

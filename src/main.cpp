@@ -63,6 +63,8 @@ static constexpr unsigned long AIO_RETRY_INTERVAL_MS = 5000;
 static constexpr unsigned long WEATHER_REFRESH_INTERVAL_MS = 600000;
 static constexpr unsigned long WEATHER_RETRY_INTERVAL_MS = 60000;
 static constexpr unsigned long WIFI_STARTUP_HOME_DELAY_MS = 3000;
+static constexpr uint8_t BLE_LOG_CHUNK_SIZE = 20;
+static constexpr uint8_t BLE_LOG_QUEUE_DEPTH = 32;
 using OledScene = TftDisplay::DisplayScene;
 using TftDisplay::DISPLAY_FRAME_INTERVAL_MS;
 using TftDisplay::DISPLAY_TRANSIENT_SCENE_MS;
@@ -159,6 +161,11 @@ BLEServer* bleServer = nullptr;
 BLECharacteristic* bleDataCharacteristic = nullptr;
 BLECharacteristic* bleCommandCharacteristic = nullptr;
 BLECharacteristic* bleLogCharacteristic = nullptr;
+struct BleLogChunk {
+  uint8_t length = 0;
+  uint8_t data[BLE_LOG_CHUNK_SIZE] = {};
+};
+QueueHandle_t bleLogQueue = nullptr;
 
 
 bool wifiWasConnected = false;
@@ -659,12 +666,14 @@ void startWeatherTask() {
 
 class FallBleServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer*) override {
+    if (bleLogQueue != nullptr) xQueueReset(bleLogQueue);
     bleClientConnected.store(true);
     pendingBleConnectBeep.store(true);
   }
 
   void onDisconnect(BLEServer*) override {
     bleClientConnected.store(false);
+    if (bleLogQueue != nullptr) xQueueReset(bleLogQueue);
     BLEAdvertising* advertising = BLEDevice::getAdvertising();
     if (!advertising) {
       Serial.println(F("BLE 中斷後重新廣播失敗。"));
@@ -675,6 +684,17 @@ class FallBleServerCallbacks : public BLEServerCallbacks {
   }
 };
 
+void bleLogTask(void*) {
+  BleLogChunk chunk;
+  for (;;) {
+    if (xQueueReceive(bleLogQueue, &chunk, portMAX_DELAY) != pdPASS) continue;
+    if (!bleClientConnected.load() || !bleLogCharacteristic) continue;
+    bleLogCharacteristic->setValue(std::string(
+        reinterpret_cast<const char*>(chunk.data), chunk.length));
+    bleLogCharacteristic->notify();
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
 
 class FallBleCommandCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* characteristic) override {
@@ -689,14 +709,20 @@ class FallBleCommandCallbacks : public BLECharacteristicCallbacks {
 };
 void logMessage(const String& msg) {
   Serial.println(msg);
-  if (bleLogCharacteristic && bleClientConnected.load()) {
+  if (bleLogQueue != nullptr && bleClientConnected.load()) {
     String line = msg + "\n";
-    for (size_t offset = 0; offset < line.length(); offset += 20) {
-      String chunk = line.substring(offset, offset + 20);
-      bleLogCharacteristic->setValue(
-          std::string(chunk.c_str(), chunk.length()));
-      bleLogCharacteristic->notify();
-      delay(5);
+    const char* bytes = line.c_str();
+    const size_t length = line.length();
+    for (size_t offset = 0; offset < length; offset += BLE_LOG_CHUNK_SIZE) {
+      BleLogChunk chunk;
+      const size_t remaining = length - offset;
+      chunk.length = static_cast<uint8_t>(
+          remaining < BLE_LOG_CHUNK_SIZE ? remaining : BLE_LOG_CHUNK_SIZE);
+      memcpy(chunk.data, bytes + offset, chunk.length);
+      if (xQueueSend(bleLogQueue, &chunk, 0) != pdPASS) {
+        Serial.println(F("[BLE] 日誌佇列已滿，部分藍牙日誌未傳送。"));
+        break;
+      }
     }
   }
 }
@@ -777,12 +803,14 @@ void sendBleStatusSnapshot() {
   logMessage(String("雲端連線：") + (mqttClient.connected() ? "Adafruit IO 已連線" : "未連線"));
   logOsmMapStatus();
 }
-
+extern TaskHandle_t sensorTaskHandle;
 void startBleServer() {
   if (bleStarted) return;
 
   reportMemorySnapshot("before BLE initialization");
+  if (sensorTaskHandle != nullptr) vTaskSuspend(sensorTaskHandle); // 暫停感測器避開電流尖峰
   BLEDevice::init(BLE_DEVICE_NAME);
+  esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_DEFAULT, ESP_PWR_LVL_N0); // 降低藍牙發射功率防低電壓當機
   BLEDevice::setMTU(64);
   bleServer = BLEDevice::createServer();
   bleServer->setCallbacks(new FallBleServerCallbacks());
@@ -801,8 +829,21 @@ void startBleServer() {
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
   bleLogCharacteristic->addDescriptor(new BLE2902());
   service->start();
+  bleLogQueue = xQueueCreate(BLE_LOG_QUEUE_DEPTH, sizeof(BleLogChunk));
+  if (bleLogQueue == nullptr) {
+    Serial.println(F("[BLE] 日誌佇列建立失敗，藍牙日誌串流停用。"));
+  } else {
+    const BaseType_t logTaskCreated = xTaskCreatePinnedToCore(
+        bleLogTask, "BleLog", 3072, nullptr, 1, nullptr, 0);
+    if (logTaskCreated != pdPASS) {
+      vQueueDelete(bleLogQueue);
+      bleLogQueue = nullptr;
+      Serial.println(F("[BLE] 日誌工作建立失敗，藍牙日誌串流停用。"));
+    }
+  }
   pinMode(CLEAR_BUTTON_PIN, INPUT_PULLUP);
   bleStarted = true;
+  if (sensorTaskHandle != nullptr) vTaskResume(sensorTaskHandle);
   updateBleData();
   Serial.println(F("BLE 服務已初始化。"));
   reportMemorySnapshot("after BLE initialization");
@@ -1079,9 +1120,6 @@ SPLASH_WALK_IN_MS + SPLASH_WALK_IN_PLACE_MS +
 SPLASH_WALK_OUT_MS + DISPLAY_FRAME_INTERVAL_MS) {
 gpsSearchStartedAt = now;
 setOledScene(OledScene::GpsSearching);
-if (!bleStarted) {
-  startBleServer(); // 進入等待 GPS 定位畫面時立即開啟藍牙服務
-}
 }
 break;
 case OledScene::GpsSearching:
@@ -2655,7 +2693,6 @@ void loop() {
   static bool prevBleConnected = false;
   const bool nowBleConnected = bleClientConnected.load();
   if (nowBleConnected && !prevBleConnected) {
-    delay(300);
     sendBleStatusSnapshot();
   }
   prevBleConnected = nowBleConnected;
@@ -2723,11 +2760,15 @@ if (wifiStartupStarted.load()) {
           wifiTestViewStartedAt = millis();
           setOledScene(OledScene::Home);
         }
-        // Start BLE here only if startup did not already initialize it.
-        // 進手錶主頁 2 秒後，背景穩定上傳 Adafruit IO 網站雲端資料（關閉 BLE，不佔額外記憶體）
+                // 進手錶主頁 2 秒後，背景穩定上傳 Adafruit IO 網站雲端資料
         if (millis() - timeSyncedAt >= 2000) {
           publishDeviceData();
         }
+        // 等 GPS 與開機動畫全部跑完、穩定進入主頁且校時完成後 5 秒，再安全啟動藍牙
+        if (!bleStarted && millis() - timeSyncedAt >= 5000) {
+          startBleServer();
+        }
+
       }
     }
   }

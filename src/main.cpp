@@ -2750,6 +2750,9 @@ if (pendingSensorFallNotice.exchange(false)) {
 processAlarmControls();
 updateAlarmOutputs();
 readGpsReceiver();
+if (!bleStarted && currentGpsFix()) {
+  startBleServer();
+}
 reportSystemSnapshot();
 updateGpsUi();
 if (gpsStartupHomePending) {
@@ -2813,14 +2816,6 @@ if (wifiTestHomeReady) {
   updateWifiTestAlarm();
   if (!alarmTriggered.load()) {
     processWifiTestButton();
-  }
-
-  if (!bleStarted && wifiTestView == WifiTestView::Home &&
-      digitalRead(CLEAR_BUTTON_PIN) == HIGH &&
-      timeSyncedAt != 0 &&
-      millis() - timeSyncedAt >= 5000 &&
-      millis() - wifiTestViewStartedAt >= TftDisplay::DISPLAY_TRANSITION_MS) {
-    startBleServer();
   }
 
   allowWeatherFetch = (wifiTestView == WifiTestView::Weather);

@@ -1,7 +1,7 @@
 # 智慧跌倒偵測系統（PlatformIO）
 
 這個專案使用 ESP32、MPU6050、GPS、ST7735 TFT 與警報硬體偵測跌倒。ESP32 透過 Wi-Fi／MQTT 將資料上傳至 Adafruit IO；網站可透過網際網路讀取雲端資料，也可用 Web Bluetooth 直接接收 ESP32 即時資料。若 ESP32 的 Adafruit IO 連線未啟動，且瀏覽器已連線 BLE 與 AIO，網站會每 30 秒把最新資料轉送到雲端，讓其他裝置也能讀取。
-目前 `src/main.cpp` 的 `WIFI_TEST_MODE` 預設為 `0`，即完整跌倒偵測流程。開機動畫與 GPS 定位進度完成後，韌體先顯示手錶主頁並啟動 Wi-Fi；Wi-Fi 校時完成 5 秒後，若仍停留在主頁且沒有按鍵操作，才初始化 BLE，避免和功能選單切換同時配置資源。BLE 日誌佇列與工作只在 BLE 用戶端連線後建立；網站可連線此 BLE 服務接收即時資料。Wi-Fi 校時完成後才啟動天氣／雲端工作。若要使用獨立的 Wi-Fi／手錶介面測試模式，將 `WIFI_TEST_MODE` 設為 `1`；Wi-Fi 連線後會進入主頁，不會立即初始化地圖，需從功能選單選擇地圖類型並確認後才下載圖磚。曾連線後若 Wi-Fi 中斷，會顯示 `WiFi Disconnected` 並持續重連；完整模式地圖期間 GPS 失效會顯示 `PLEASE FIX GPS...`，GPS 恢復後會重新載入當前位置。
+目前 `src/main.cpp` 的 `WIFI_TEST_MODE` 預設為 `0`，即完整跌倒偵測流程。GPS 首次取得有效定位後，韌體會立即初始化並廣播 BLE，不必等待 Wi-Fi 校時、停留在主畫面或避免按鍵操作；BLE 日誌佇列與工作只在 BLE 用戶端連線後建立，網站可連線此 BLE 服務接收即時資料。Wi-Fi 校時完成後才啟動天氣／雲端工作。若要使用獨立的 Wi-Fi／手錶介面測試模式，將 `WIFI_TEST_MODE` 設為 `1`；Wi-Fi 連線後會進入主頁，不會立即初始化地圖，需從功能選單選擇地圖類型並確認後才下載圖磚。曾連線後若 Wi-Fi 中斷，會顯示 `WiFi Disconnected` 並持續重連；完整模式地圖期間 GPS 失效會顯示 `PLEASE FIX GPS...`，GPS 恢復後會重新載入當前位置。
 
 地圖快取與背景工作會延後到 GPS 有效、Wi-Fi 已連線且網路校時完成後才初始化；PNG 解碼器則等圖磚下載完成、需要解碼時才從 heap 配置，保留 TLS 握手所需記憶體。網站「ESP32 序列訊息」只會顯示使用者主動連接的 USB 序列埠訊息；`最新地圖訊息` 欄位會保留最近一筆地圖相關輸出。若 PNG 解碼器配置失敗（LCD 顯示 `Map Init Error (12)`），USB 序列埠會列出解碼器需求記憶體、可用 heap 與最大連續區塊。韌體每 30 秒重試一次。若需暫時停用地圖隔離 Wi-Fi 問題，可將 `src/tft_display.cpp` 的 `OSM_MAP_ENABLED` 設為 `0`；LCD 會顯示 `Map test disabled`，GPS、MPU6050、BLE 與 Wi-Fi 仍會運作。
 

@@ -4496,11 +4496,12 @@ async function connectBluetoothMonitor() {
     const connectButton = document.getElementById('connectBluetoothButton');
     connectButton.disabled = true;
     status.textContent = '正在搜尋附近的 ESP32 藍牙裝置...';
-    status.style.color = '#adbad0';
+    status.style.color = '#adbad0'; 
     let device = null;
     try {
         device = await navigator.bluetooth.requestDevice({
-            filters: [{ services: [BLE_UUIDS.service] }]
+            filters: [{ name: 'ESP32_Fall_Monitor' }],
+            optionalServices: [BLE_UUIDS.service]
         });
         device.addEventListener('gattserverdisconnected', handleBluetoothDisconnect);
         const server = await device.gatt.connect();

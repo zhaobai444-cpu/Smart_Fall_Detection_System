@@ -1132,17 +1132,27 @@ setOledScene(OledScene::GpsSearching);
 }
 break;
 case OledScene::GpsSearching:
-if (!currentGpsFix() ||
-now - gpsSearchStartedAt < 1500) {
-gpsFixBeepStarted = false;
-} else if (!gpsFixBeepStarted) {
-beginBuzzerSignal(BuzzerSignal::GpsAcquired);
-gpsFixBeepStarted = true;
-} else if (buzzerSignal == BuzzerSignal::None) {
-gpsFixBeepStarted = false;
-setOledScene(OledScene::GpsFixProgress);
-}
-break;
+  if (!gpsFixBeepStarted) {
+    // 還沒開始播提示音前，才需要檢查是否已定位且搜尋滿 1.5 秒
+    if (currentGpsFix() && (now - gpsSearchStartedAt >= 1500)) {
+      Serial.println(F("[GPS UI] 確認定位成功，開始播放提示音並準備跳轉動畫"));
+      beginBuzzerSignal(BuzzerSignal::GpsAcquired);
+      gpsFixBeepStarted = true;
+    }
+  } else {
+    // 已經開始播提示音後，等蜂鳴器播完就直接跳轉到 GpsFixProgress
+    // (加上超時保護：就算蜂鳴器狀態被其他事件覆蓋，超過 600ms 也強制跳轉)
+    static unsigned long beepStartedAt = 0;
+    if (beepStartedAt == 0) beepStartedAt = now;
+
+    if (buzzerSignal == BuzzerSignal::None || (now - beepStartedAt >= 600)) {
+      Serial.println(F("[GPS UI] 跳轉至 GpsFixProgress 動畫"));
+      beepStartedAt = 0;
+      gpsFixBeepStarted = false;
+      setOledScene(OledScene::GpsFixProgress);
+    }
+  }
+  break;
 case OledScene::GpsFixProgress:
   if (now - oledSceneStartedAt >=
       GPS_FIX_PROGRESS_MS + DISPLAY_FRAME_INTERVAL_MS) {
@@ -1252,7 +1262,7 @@ bool synchronizeClock() {
     timeSyncStarted = true;
     timeSyncStartedAt = millis();
     setOledScene(OledScene::TimeSyncing);
-    configTzTime("CST-8", "pool.ntp.org", "time.nist.gov", "https://cloudflare.com");
+  configTzTime("CST-8", "pool.ntp.org", "time.nist.gov", "time.cloudflare.com");
   }
   struct tm timeInfo;
   if (getLocalTime(&timeInfo, 0)) {
@@ -2750,9 +2760,9 @@ if (pendingSensorFallNotice.exchange(false)) {
 processAlarmControls();
 updateAlarmOutputs();
 readGpsReceiver();
-if (!bleStarted && currentGpsFix()) {
-  startBleServer();
-}
+//if (!bleStarted && currentGpsFix()) {
+//startBleServer();
+//}
 reportSystemSnapshot();
 updateGpsUi();
 if (gpsStartupHomePending) {
@@ -2831,7 +2841,7 @@ if (wifiTestHomeReady) {
   else if (wifiTestView == WifiTestView::Alarm) targetScene = OledScene::AlarmClock;
   else if (wifiTestView == WifiTestView::AlarmEditor) targetScene = OledScene::AlarmEditor;
 
-  const bool sceneChanged = (oledScene != targetScene) || forceWifiTestRedraw;
+const bool sceneChanged = (oledScene != targetScene) || forceWifiTestRedraw;
   if (oledScene != targetScene) {
     oledScene = targetScene;
     oledSceneStartedAt = wifiTestViewStartedAt;

@@ -2760,9 +2760,9 @@ if (pendingSensorFallNotice.exchange(false)) {
 processAlarmControls();
 updateAlarmOutputs();
 readGpsReceiver();
-//if (!bleStarted && currentGpsFix()) {
-//startBleServer();
-//}
+if (!bleStarted && millis() > 10000) {
+  startBleServer();
+}
 reportSystemSnapshot();
 updateGpsUi();
 if (gpsStartupHomePending) {

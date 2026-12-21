@@ -696,6 +696,24 @@ void bleLogTask(void*) {
   }
 }
 
+void startBleLogStreaming() {
+  if (bleLogQueue != nullptr) return;
+
+  bleLogQueue = xQueueCreate(BLE_LOG_QUEUE_DEPTH, sizeof(BleLogChunk));
+  if (bleLogQueue == nullptr) {
+    Serial.println(F("[BLE] 日誌佇列建立失敗，藍牙日誌串流停用。"));
+    return;
+  }
+
+  const BaseType_t logTaskCreated = xTaskCreatePinnedToCore(
+      bleLogTask, "BleLog", 3072, nullptr, 1, nullptr, 0);
+  if (logTaskCreated != pdPASS) {
+    vQueueDelete(bleLogQueue);
+    bleLogQueue = nullptr;
+    Serial.println(F("[BLE] 日誌工作建立失敗，藍牙日誌串流停用。"));
+  }
+}
+
 class FallBleCommandCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* characteristic) override {
     const size_t len = characteristic->getLength();
@@ -829,18 +847,6 @@ void startBleServer() {
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
   bleLogCharacteristic->addDescriptor(new BLE2902());
   service->start();
-  bleLogQueue = xQueueCreate(BLE_LOG_QUEUE_DEPTH, sizeof(BleLogChunk));
-  if (bleLogQueue == nullptr) {
-    Serial.println(F("[BLE] 日誌佇列建立失敗，藍牙日誌串流停用。"));
-  } else {
-    const BaseType_t logTaskCreated = xTaskCreatePinnedToCore(
-        bleLogTask, "BleLog", 3072, nullptr, 1, nullptr, 0);
-    if (logTaskCreated != pdPASS) {
-      vQueueDelete(bleLogQueue);
-      bleLogQueue = nullptr;
-      Serial.println(F("[BLE] 日誌工作建立失敗，藍牙日誌串流停用。"));
-    }
-  }
   pinMode(CLEAR_BUTTON_PIN, INPUT_PULLUP);
   bleStarted = true;
   if (sensorTaskHandle != nullptr) vTaskResume(sensorTaskHandle);
@@ -878,6 +884,8 @@ void updateBleData() {
   const bool wifiStarted = wifiStartupStarted.load();
   const wl_status_t wifiStatus = WiFi.status();
   const bool wifiConnected = wifiStarted && wifiStatus == WL_CONNECTED;
+  const bool aioSyncActive = mqttClient.connected() && lastAioPublish != 0 &&
+                             millis() - lastAioPublish < 30000;
   uint8_t payload[39] = {};
   for (uint8_t index = 0; index < 4; ++index) {
     payload[index] = static_cast<uint8_t>(
@@ -888,7 +896,8 @@ void updateBleData() {
   payload[8] = (location.valid ? 0x01 : 0x00) |
                (alarmTriggered.load() ? 0x02 : 0x00) |
                (mpuReady ? 0x04 : 0x00) |
-               (wifiConnected ? 0x08 : 0x00);
+               (wifiConnected ? 0x08 : 0x00) |
+               (aioSyncActive ? 0x10 : 0x00);
   memcpy(payload + 9, &reading.accelerationXG, sizeof(float));
   memcpy(payload + 13, &reading.accelerationYG, sizeof(float));
   memcpy(payload + 17, &reading.accelerationZG, sizeof(float));
@@ -1403,7 +1412,7 @@ void publishDeviceData() {
 
   static uint8_t publishStep = 0;
   static bool cycleSuccess = true;
-  if (millis() - lastAioPublish < 2000) return;
+  if (millis() - lastAioPublish < 2500) return;
   lastAioPublish = millis();
 
   const bool gpsValid = currentGpsFix();
@@ -1445,12 +1454,36 @@ void publishDeviceData() {
         stepOk = publishAioValue("fall-accel-z-g", "Z 軸加速度", String(reading.accelerationZG, 3).c_str());
       }
       break;
+    case 7:
+      if (mpuReady) {
+        const MpuReading reading = getMpuReading();
+        stepOk = publishAioValue("fall-gyro-x-dps", "X 軸角速度", String(reading.rotationXDegreesPerSecond, 1).c_str());
+      }
+      break;
+    case 8:
+      if (mpuReady) {
+        const MpuReading reading = getMpuReading();
+        stepOk = publishAioValue("fall-gyro-y-dps", "Y 軸角速度", String(reading.rotationYDegreesPerSecond, 1).c_str());
+      }
+      break;
+    case 9:
+      if (mpuReady) {
+        const MpuReading reading = getMpuReading();
+        stepOk = publishAioValue("fall-gyro-z-dps", "Z 軸角速度", String(reading.rotationZDegreesPerSecond, 1).c_str());
+      }
+      break;
+    case 10:
+      if (mpuReady) {
+        const MpuReading reading = getMpuReading();
+        stepOk = publishAioValue("fall-temperature-c", "感測器溫度", String(reading.temperatureCelsius, 1).c_str());
+      }
+      break;
   }
 
   cycleSuccess &= stepOk;
   ++publishStep;
 
-  if (publishStep >= 7) {
+  if (publishStep >= 11) {
     publishStep = 0;
     if (cycleSuccess) {
       logMessage(F("即時裝置資料已分批完成一輪上傳。"));
@@ -2044,6 +2077,10 @@ void handleWifiTestLongPress() {
   }
   wifiTestViewStartedAt = millis();
   forceWifiTestRedraw = true;
+  if (previousView == WifiTestView::Home &&
+      wifiTestView == WifiTestView::Menu) {
+    reportMemorySnapshot("before opening function menu");
+  }
   Serial.println(previousView == WifiTestView::Home
                      ? F("長按：開啟功能選單。")
                      : wifiTestView == WifiTestView::Menu
@@ -2592,7 +2629,7 @@ Serial.println(F("GPS 序列埠已啟動。"));
 mqttClient.setServer(AIO_HOST, AIO_PORT);
 mqttClient.setServer(AIO_HOST, AIO_PORT);
 mqttClient.setCallback(onMqttMessage);
-esp_bt_controller_mem_release(ESP_BT_MODE_BTDM);
+esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
 const BaseType_t taskCreated = xTaskCreatePinnedToCore(
     mpuSensorTask, "Sensor", 4096, nullptr, 3, &sensorTaskHandle, 1);
 sensorTaskStarted = taskCreated == pdPASS;
@@ -2693,6 +2730,7 @@ void loop() {
   static bool prevBleConnected = false;
   const bool nowBleConnected = bleClientConnected.load();
   if (nowBleConnected && !prevBleConnected) {
+    startBleLogStreaming();
     sendBleStatusSnapshot();
   }
   prevBleConnected = nowBleConnected;
@@ -2764,11 +2802,6 @@ if (wifiStartupStarted.load()) {
         if (millis() - timeSyncedAt >= 2000) {
           publishDeviceData();
         }
-        // 等 GPS 與開機動畫全部跑完、穩定進入主頁且校時完成後 5 秒，再安全啟動藍牙
-        if (!bleStarted && millis() - timeSyncedAt >= 5000) {
-          startBleServer();
-        }
-
       }
     }
   }
@@ -2780,6 +2813,14 @@ if (wifiTestHomeReady) {
   updateWifiTestAlarm();
   if (!alarmTriggered.load()) {
     processWifiTestButton();
+  }
+
+  if (!bleStarted && wifiTestView == WifiTestView::Home &&
+      digitalRead(CLEAR_BUTTON_PIN) == HIGH &&
+      timeSyncedAt != 0 &&
+      millis() - timeSyncedAt >= 5000 &&
+      millis() - wifiTestViewStartedAt >= TftDisplay::DISPLAY_TRANSITION_MS) {
+    startBleServer();
   }
 
   allowWeatherFetch = (wifiTestView == WifiTestView::Weather);

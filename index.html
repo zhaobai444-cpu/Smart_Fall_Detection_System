@@ -1958,8 +1958,8 @@
             </div>
             <div class="mi-card" id="cloudCard">
                 <h3>☁️ Adafruit IO 遠端連線</h3>
-                <p id="cloudStatus" role="status">雲端連線為遠端替代方式；附近的 ESP32 可直接使用上方藍牙連線，不需要 Adafruit IO。</p>
-                <p class="cloud-security-note">建立 fall-latitude、fall-longitude、fall-gps-valid、fall-alarm、fall-command 與 fall-accel-x-g、fall-accel-y-g、fall-accel-z-g feeds，可透過雲端同步 GPS、跌倒警報與三軸加速度。藍牙連線另可同步角速度、溫度及裝置 Wi-Fi 狀態。下方輸入 AIO 帳號／金鑰後按「連線雲端」。</p>
+                <p id="cloudStatus" role="status">BLE 可直接更新目前網站；若 ESP32 尚未連上 Adafruit IO，網站會在藍牙連線期間代為轉送資料。</p>
+                <p class="cloud-security-note">建立 fall-latitude、fall-longitude、fall-gps-valid、fall-alarm、fall-command、fall-accel-x-g、fall-accel-y-g、fall-accel-z-g、fall-gyro-x-dps、fall-gyro-y-dps、fall-gyro-z-dps 與 fall-temperature-c feeds，可透過雲端同步 GPS、跌倒警報及 MPU6050 數據。裝置已連上 Adafruit IO 時由 ESP32 上傳，避免重複寫入；否則網站會每 30 秒透過 BLE 橋接最新資料。請在下方輸入 AIO 帳號／金鑰後按「連線雲端」。</p>
                 <form id="cloudCredentialForm" class="cloud-credentials" autocomplete="off">
                     <label for="aioUsername">Adafruit IO 帳號</label>
                     <input id="aioUsername" name="username" type="text" autocomplete="off" spellcheck="false" required>
@@ -3909,6 +3909,8 @@ let cloudSession = null;
 let cloudPollTimer = null;
 let aioAutoConnectStarted = false;
 let bluetoothSession = null;
+let lastBluetoothAioForwardAt = 0;
+let bluetoothAioForwardInProgress = false;
 let serialPort = null;
 let serialReader = null;
 let serialReadTask = null;
@@ -3923,8 +3925,13 @@ const AIO_FEEDS = {
     accelX: 'fall-accel-x-g',
     accelY: 'fall-accel-y-g',
     accelZ: 'fall-accel-z-g',
+    gyroX: 'fall-gyro-x-dps',
+    gyroY: 'fall-gyro-y-dps',
+    gyroZ: 'fall-gyro-z-dps',
+    temperature: 'fall-temperature-c',
     command: 'fall-command'
 };
+const BLE_AIO_BRIDGE_INTERVAL_MS = 30000;
 const BLE_UUIDS = {
     service: '8fafc201-1fb5-459e-8fcc-c5c9c331914b',
     data: '8fafc202-1fb5-459e-8fcc-c5c9c331914b',
@@ -4110,7 +4117,7 @@ function updateGyroscopeReadings(data) {
     } else if (axes.every(Number.isFinite) && Number.isFinite(data.temperature)) {
         status.textContent = `角速度與溫度資料已更新｜${new Date().toLocaleTimeString('zh-TW')}`;
     } else {
-        status.textContent = 'Adafruit IO 雲端目前只提供三軸加速度，沒有角速度與溫度 feeds。';
+        status.textContent = '雲端尚無角速度與溫度資料；請建立對應 feeds，或透過藍牙取得即時數據。';
     }
 }
 
@@ -4413,6 +4420,7 @@ function decodeBluetoothTelemetry(value) {
         gpsValid: Boolean(flags & 0x01),
         fall: Boolean(flags & 0x02),
         mpuReady: Boolean(flags & 0x04),
+        aioConnected: Boolean(flags & 0x10),
         accelX: readFloat(9),
         accelY: readFloat(13),
         accelZ: readFloat(17),
@@ -4429,10 +4437,12 @@ function decodeBluetoothTelemetry(value) {
 function handleBluetoothTelemetry(event) {
     if (!bluetoothSession) return;
     try {
-        renderDeviceStatus(decodeBluetoothTelemetry(event.target.value));
+        const data = decodeBluetoothTelemetry(event.target.value);
+        renderDeviceStatus(data);
         const status = document.getElementById('bluetoothStatus');
         status.textContent = '藍牙已連線，裝置資料即時同步中。';
         status.style.color = '#73dfb0';
+        forwardBluetoothTelemetryToAio(data);
     } catch (error) {
         console.error('解析 ESP32 藍牙資料失敗。', error);
         const status = document.getElementById('bluetoothStatus');
@@ -4457,6 +4467,11 @@ function handleBluetoothDisconnect(event) {
     if (pendingLog) appendSerialOutput(pendingLog);
     document.getElementById('bluetoothStatus').textContent = 'ESP32 藍牙已中斷。';
     document.getElementById('bluetoothStatus').style.color = '#ff8b95';
+    if (cloudSession) {
+        const cloudStatus = document.getElementById('cloudStatus');
+        cloudStatus.textContent = '藍牙已中斷，網站 BLE 雲端轉送已停止；Adafruit IO 連線仍保留。';
+        cloudStatus.style.color = '#adbad0';
+    }
     document.getElementById('disconnectBluetoothButton').disabled = true;
     document.getElementById('connectBluetoothButton').disabled = false;
     updateCommandButtonState();
@@ -4498,6 +4513,7 @@ async function connectBluetoothMonitor() {
             commandCharacteristic,
             logDecoder: new TextDecoder()
         };
+        lastBluetoothAioForwardAt = 0;
         dataCharacteristic.addEventListener(
             'characteristicvaluechanged',
             handleBluetoothTelemetry
@@ -4542,6 +4558,11 @@ function disconnectBluetoothMonitor() {
     document.getElementById('connectBluetoothButton').disabled = false;
     document.getElementById('bluetoothStatus').textContent = '已中斷 ESP32 藍牙連線。';
     document.getElementById('bluetoothStatus').style.color = '#adbad0';
+    if (cloudSession) {
+        const cloudStatus = document.getElementById('cloudStatus');
+        cloudStatus.textContent = '藍牙已中斷，網站 BLE 雲端轉送已停止；Adafruit IO 連線仍保留。';
+        cloudStatus.style.color = '#adbad0';
+    }
     updateCommandButtonState();
     const livePill = document.getElementById('appLivePill');
     livePill.classList.remove('is-online', 'is-alert');
@@ -4651,6 +4672,91 @@ async function requestAio(path, options = {}) {
     return response;
 }
 
+async function writeAioFeed(feedKey, value, optional = false) {
+    try {
+        await requestAio(
+            `/feeds/${encodeURIComponent(feedKey)}/data`,
+            {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ value })
+            }
+        );
+        return true;
+    } catch (error) {
+        if (optional && error.status === 404) return false;
+        throw error;
+    }
+}
+
+async function uploadBluetoothSnapshotToAio(data) {
+    const uploads = [
+        writeAioFeed(AIO_FEEDS.latitude, data.gpsValid ? data.lat.toFixed(6) : '0'),
+        writeAioFeed(AIO_FEEDS.longitude, data.gpsValid ? data.lng.toFixed(6) : '0'),
+        writeAioFeed(AIO_FEEDS.gpsValid, data.gpsValid ? '1' : '0'),
+        writeAioFeed(AIO_FEEDS.alarm, data.fall ? '1' : '0')
+    ];
+    if (data.mpuReady) {
+        [
+            [AIO_FEEDS.accelX, data.accelX, 3],
+            [AIO_FEEDS.accelY, data.accelY, 3],
+            [AIO_FEEDS.accelZ, data.accelZ, 3],
+            [AIO_FEEDS.gyroX, data.gyroX, 1],
+            [AIO_FEEDS.gyroY, data.gyroY, 1],
+            [AIO_FEEDS.gyroZ, data.gyroZ, 1],
+            [AIO_FEEDS.temperature, data.temperature, 1]
+        ].forEach(([feed, value, precision]) => {
+            if (Number.isFinite(value)) {
+                uploads.push(writeAioFeed(feed, value.toFixed(precision), true));
+            }
+        });
+    }
+    await Promise.all(uploads);
+}
+
+function forwardBluetoothTelemetryToAio(data) {
+    const status = document.getElementById('cloudStatus');
+    if (!cloudSession) {
+        status.textContent = data.aioConnected
+            ? 'BLE 網頁同步正常；ESP32 已直接連上 Adafruit IO。'
+            : 'BLE 網頁同步正常；若要轉送至 Adafruit IO，請先連線雲端。';
+        status.style.color = data.aioConnected ? '#73dfb0' : '#ffd27a';
+        return;
+    }
+    if (data.aioConnected) {
+        status.textContent = 'ESP32 已連上 Adafruit IO，由裝置直接同步；網站 BLE 僅更新目前畫面。';
+        status.style.color = '#73dfb0';
+        return;
+    }
+
+    const now = Date.now();
+    if (bluetoothAioForwardInProgress ||
+        now - lastBluetoothAioForwardAt < BLE_AIO_BRIDGE_INTERVAL_MS) {
+        return;
+    }
+
+    lastBluetoothAioForwardAt = now;
+    bluetoothAioForwardInProgress = true;
+    status.textContent = 'ESP32 尚未連上 Adafruit IO；網站正透過 BLE 每 30 秒轉送資料。';
+    status.style.color = '#adbad0';
+    const session = cloudSession;
+    void uploadBluetoothSnapshotToAio(data)
+        .then(() => {
+            if (cloudSession !== session || !bluetoothSession) return;
+            status.textContent = 'BLE 資料已轉送至 Adafruit IO；目前網站也在即時顯示。';
+            status.style.color = '#73dfb0';
+        })
+        .catch(error => {
+            console.error('透過 BLE 橋接資料至 Adafruit IO 失敗。', error);
+            if (cloudSession !== session || !bluetoothSession) return;
+            status.textContent = `BLE 雲端轉送失敗：${error.message}`;
+            status.style.color = '#ff8b95';
+        })
+        .finally(() => {
+            bluetoothAioForwardInProgress = false;
+        });
+}
+
 async function readAioFeed(feedKey, optional = false) {
     let response;
     try {
@@ -4674,7 +4780,11 @@ async function fetchCloudStatus() {
         alarmValue,
         accelXValue,
         accelYValue,
-        accelZValue
+        accelZValue,
+        gyroXValue,
+        gyroYValue,
+        gyroZValue,
+        temperatureValue
     ] = await Promise.all([
         readAioFeed(AIO_FEEDS.latitude, true),
         readAioFeed(AIO_FEEDS.longitude, true),
@@ -4682,7 +4792,11 @@ async function fetchCloudStatus() {
         readAioFeed(AIO_FEEDS.alarm),
         readAioFeed(AIO_FEEDS.accelX, true),
         readAioFeed(AIO_FEEDS.accelY, true),
-        readAioFeed(AIO_FEEDS.accelZ, true)
+        readAioFeed(AIO_FEEDS.accelZ, true),
+        readAioFeed(AIO_FEEDS.gyroX, true),
+        readAioFeed(AIO_FEEDS.gyroY, true),
+        readAioFeed(AIO_FEEDS.gyroZ, true),
+        readAioFeed(AIO_FEEDS.temperature, true)
     ]);
     const gpsValid = gpsValidValue === true || gpsValidValue === 1
         || gpsValidValue === '1' || gpsValidValue === 'true';
@@ -4696,9 +4810,13 @@ async function fetchCloudStatus() {
             || alarmValue === '1' || alarmValue === 'true',
         accelX: accelXValue === null ? null : Number(accelXValue),
         accelY: accelYValue === null ? null : Number(accelYValue),
-        accelZ: accelZValue === null ? null : Number(accelZValue)
+        accelZ: accelZValue === null ? null : Number(accelZValue),
+        gyroX: gyroXValue === null ? null : Number(gyroXValue),
+        gyroY: gyroYValue === null ? null : Number(gyroYValue),
+        gyroZ: gyroZValue === null ? null : Number(gyroZValue),
+        temperature: temperatureValue === null ? null : Number(temperatureValue)
     };
-    ['accelX', 'accelY', 'accelZ'].forEach(axis => {
+    ['accelX', 'accelY', 'accelZ', 'gyroX', 'gyroY', 'gyroZ', 'temperature'].forEach(axis => {
         if (!Number.isFinite(data[axis])) data[axis] = null;
     });
     if (gpsValid && !isValidCoordinate(lat, lng)) {
@@ -4708,13 +4826,15 @@ async function fetchCloudStatus() {
 }
 
 async function refreshCloudStatus() {
-    if (!cloudSession) return;
+    if (!cloudSession || bluetoothSession) return;
     try {
         await fetchCloudStatus();
+        if (bluetoothSession) return;
         const status = document.getElementById('cloudStatus');
         status.textContent = '雲端已連線，ESP32 資料同步中。';
         status.style.color = '#73dfb0';
     } catch (error) {
+        if (bluetoothSession) return;
         console.error('讀取 Adafruit IO 資料失敗。', error);
         const status = document.getElementById('cloudStatus');
         status.textContent = `雲端資料讀取失敗：${error.message}`;

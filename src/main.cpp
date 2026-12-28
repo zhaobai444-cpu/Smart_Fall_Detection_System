@@ -81,7 +81,7 @@ static constexpr char BLE_LOG_UUID[]     = "8fafc204-1fb5-459e-8fcc-c5c9c331914b
 static constexpr float STANDARD_GRAVITY = 9.80665f;
 static constexpr float FALL_IMPACT_G = 3.5f;
 static constexpr uint8_t FALL_IMPACT_CONFIRM_SAMPLES = 3;
-static constexpr unsigned long BLE_UPDATE_INTERVAL_MS = 500;
+static constexpr unsigned long BLE_UPDATE_INTERVAL_MS = 100;
 static constexpr unsigned long MPU_SAMPLE_INTERVAL_MS = 20;
 static constexpr uint8_t OLED_SDA_PIN = 21;
 static constexpr uint8_t OLED_SCL_PIN = 22;
@@ -2612,6 +2612,7 @@ if (wifiTestButtonQueue != nullptr) {
 }
 wifiTestLanguageSelection = static_cast<uint8_t>(TftDisplay::currentLanguage());
 loadWifiTestAlarms();
+startBleServer();
 
 gpsUiActive = true;
 oledScene = OledScene::Startup;
@@ -2741,8 +2742,7 @@ if (wifiStartupPending &&
 static unsigned long timeSyncedAt = 0;
 const bool mapIsDownloading = (OsmMap::status() == OsmMap::Status::Loading);
 
-if (bleStarted && !mapIsDownloading &&
-    millis() - lastBleUpdate >= BLE_UPDATE_INTERVAL_MS) {
+if (bleStarted && millis() - lastBleUpdate >= BLE_UPDATE_INTERVAL_MS) {
   lastBleUpdate = millis();
   updateBleData();
 }
@@ -2769,11 +2769,6 @@ if (wifiStartupStarted.load()) {
 if (millis() - timeSyncedAt >= 2000) {
   publishDeviceData();
 }
-// 等 Wi-Fi 連線與網路校時完成後 3 秒，射頻穩定了再安全啟動 BLE 藍牙
-if (!bleStarted && millis() - timeSyncedAt >= 5000) {
-  startBleServer();
-}
-
         //等 GPS 與開機動畫全部跑完、穩定進入主頁且校時完成後 5 秒，再安全啟動藍牙
         //if (!bleStarted && millis() - timeSyncedAt >= 8000) {
         //startBleServer();

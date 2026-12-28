@@ -1,7 +1,7 @@
 # 智慧跌倒偵測系統（PlatformIO）
 
-這個專案使用 ESP32、MPU6050、GPS、ST7735 TFT 與警報硬體偵測跌倒。ESP32 透過 Wi-Fi／MQTT 將資料上傳至 Adafruit IO，手機網站再透過網際網路讀取及控制雲端資料；網站不使用藍牙直連。
-目前 `src/main.cpp` 的 `WIFI_TEST_MODE` 預設為 `0`，即完整跌倒偵測流程。開機動畫與 GPS 定位進度完成後，韌體先顯示手錶主頁並啟動 BLE，等待 3 秒再啟動 Wi-Fi；韌體仍保留 BLE 服務供其他 BLE 用戶端使用，但本網站不會連線或使用它。Wi-Fi 校時完成後才啟動天氣／雲端工作。若要使用獨立的 Wi-Fi／手錶介面測試模式，將 `WIFI_TEST_MODE` 設為 `1`；Wi-Fi 連線後會進入主頁，不會立即初始化地圖，需從功能選單選擇地圖類型並確認後才下載圖磚。曾連線後若 Wi-Fi 中斷，會顯示 `WiFi Disconnected` 並持續重連；完整模式地圖期間 GPS 失效會顯示 `PLEASE FIX GPS...`，GPS 恢復後會重新載入當前位置。
+這個專案使用 ESP32、MPU6050、GPS、ST7735 TFT 與警報硬體偵測跌倒。手機網站可透過 BLE 近距離即時讀取 MPU6050／GPS 並傳送警報命令；Adafruit IO 雲端連線則作為遠端備援。
+目前 `src/main.cpp` 的 `WIFI_TEST_MODE` 預設為 `0`，即完整跌倒偵測流程。BLE 於開機時啟動，不必等待 GPS 定位或 Wi-Fi；GPS 定位進度完成後，韌體顯示手錶主頁並等待 3 秒再啟動 Wi-Fi。Wi-Fi 校時完成後才啟動天氣／雲端工作。若要使用獨立的 Wi-Fi／手錶介面測試模式，將 `WIFI_TEST_MODE` 設為 `1`；Wi-Fi 連線後會進入主頁，不會立即初始化地圖，需從功能選單選擇地圖類型並確認後才下載圖磚。曾連線後若 Wi-Fi 中斷，會顯示 `WiFi Disconnected` 並持續重連；完整模式地圖期間 GPS 失效會顯示 `PLEASE FIX GPS...`，GPS 恢復後會重新載入當前位置。
 
 地圖快取與背景工作會延後到 GPS 有效、Wi-Fi 已連線且網路校時完成後才初始化；PNG 解碼器則等圖磚下載完成、需要解碼時才從 heap 配置，保留 TLS 握手所需記憶體。網站「ESP32 序列訊息」只會顯示使用者主動連接的 USB 序列埠訊息；`最新地圖訊息` 欄位會保留最近一筆地圖相關輸出。若 PNG 解碼器配置失敗（LCD 顯示 `Map Init Error (12)`），USB 序列埠會列出解碼器需求記憶體、可用 heap 與最大連續區塊。韌體每 30 秒重試一次。若需暫時停用地圖隔離 Wi-Fi 問題，可將 `src/tft_display.cpp` 的 `OSM_MAP_ENABLED` 設為 `0`；LCD 會顯示 `Map test disabled`，GPS、MPU6050、BLE 與 Wi-Fi 仍會運作。
 
@@ -36,7 +36,7 @@ GPS 模組使用 UART2、9600 baud；韌體設定為 ESP32 GPIO 16 接 GPS TX（
 
 ## 跌倒感測與警報
 
-MPU6050 使用獨立的 Wire1 I2C 匯流排，由獨立背景工作每 20 ms 取樣並判斷跌倒，因此 Wi-Fi／雲端等待或主迴圈其他工作不會中斷取樣；加速度合向量達到或超過 `3.5 g` 時觸發警報。警報會鎖定，直到按下實體解除按鈕或從網站經 Adafruit IO 送出 `CLEAR`。網站也能透過 Adafruit IO 送出 `SOS` 手動觸發警報。完整模式下韌體仍啟動 BLE，但本網站的資料同步與命令只使用 Wi-Fi／Adafruit IO，不使用 BLE。警報期間兩顆 LED 交替閃爍，蜂鳴器播放循環提示音。
+MPU6050 使用獨立的 Wire1 I2C 匯流排，由獨立背景工作每 20 ms 取樣並判斷跌倒，因此 Wi-Fi／雲端等待或主迴圈其他工作不會中斷取樣；加速度合向量達到或超過 `3.5 g` 時觸發警報。警報會鎖定，直到按下實體解除按鈕，或從網站透過 BLE／Adafruit IO 傳送 `CLEAR`；網站也能透過 BLE／Adafruit IO 傳送 `SOS`。BLE 約每 100 ms 通知一次即時裝置資料；網站在 BLE 連線期間以 BLE 更新圖表並暫停 Adafruit IO 輪詢。警報期間兩顆 LED 交替閃爍，蜂鳴器播放循環提示音。
 
 網站與韌體不提供台北測試定位或 GPS 模擬命令；地圖、天氣與網站座標只會使用有效的實際 GPS 定位。
 
@@ -88,9 +88,9 @@ Adafruit IO 是用來暫存 ESP32 上傳資料的雲端服務。手機網站從�
 
 ## 用手機網站查看
 
-1. 用手機開啟已透過 HTTPS 發佈的網站；手機需能連上網際網路。
-2. 在「Adafruit IO 遠端連線」輸入 Adafruit IO 帳號名稱和 AIO Key，再按「連線雲端」。成功後帳號與金鑰會保存在此瀏覽器的 `localStorage`；下次登入網站進入儀表板時會自動填入並連線。若更換金鑰，輸入新金鑰並成功連線即可更新記錄；按「清除記住的帳號與金鑰」會清除記錄並中斷雲端連線。
-3. 網站每 15 秒透過網際網路讀取 Adafruit IO。ESP32 必須已連上 Wi-Fi 並向雲端上傳資料；有效 GPS 定位會顯示座標和地圖，跌倒警報、三軸 G 值與折線圖會依雲端資料更新。可在儀表板按「發送 SOS 求救」或「解除警報」透過雲端控制警報。手機與 ESP32 不必連到同一個 Wi-Fi 網路，但兩者都必須能連上網際網路。
+1. 用手機開啟 HTTPS 網站；近距離 BLE 連線需使用支援 Web Bluetooth 的瀏覽器（例如 Android Chrome），並允許藍牙。
+2. 在儀表板按「連接 ESP32 藍牙」，選取 `ESP32_Fall_Monitor`。連線後 MPU6050 三軸加速度折線圖和警報狀態會直接由 BLE 更新；按「解除警報」或「發送 SOS 求救」可透過 BLE 傳送命令，不必設定 Adafruit IO 或讓 ESP32 連 Wi-Fi。
+3. 若要遠端查看，再選擇性設定「Adafruit IO 遠端連線」。雲端每 15 秒同步一次，ESP32 需連上 Wi-Fi；BLE 連線時網站會暫停雲端輪詢，藍牙中斷後則恢復雲端備援。Adafruit IO 帳號與金鑰可保存在瀏覽器 `localStorage`；按「清除記住的帳號與金鑰」可移除。
 
 ### 安裝成手機 App
 
@@ -101,7 +101,7 @@ Adafruit IO 是用來暫存 ESP32 上傳資料的雲端服務。手機網站從�
 網站會在收到有效 ESP32 座標後，將座標傳給 OpenStreetMap Nominatim 解析中文地區名稱；地址資料由 OpenStreetMap 提供。AIO Key 以明文保存在瀏覽器本機儲存空間，並會隨網站對 Adafruit IO 的 API 要求傳送；它不會寫入網站原始碼或 GitHub，但同一網站的 JavaScript 可讀取。請只在自己的裝置上使用，勿在共用裝置保存，也不要在公開或不受信任的網站輸入個人金鑰。
 首次進入登入畫面前，會先播放火箭升空；第一人稱座艙連續搖晃 10 秒，第 3 秒起出現流星／隕石，接著穩定飛行 5 秒，再縮小切回太空外景。火箭飛遠離場後，鏡頭與地球背景同步放大，並無縫轉場至登入畫面。登入成功後另有蟲洞過場，再進入監測儀表板。
 
-使用雲端時，手機網站只要能上網即可，不需要用 USB 接 ESP32 或連藍牙。ESP32 端則需有 Wi-Fi 網路才能向 Adafruit IO 上傳資料；網站透過網際網路讀取雲端，不要求手機和 ESP32 使用同一個 Wi-Fi。網站登入畫面「記住帳號」只記住網站登入帳號，與 Adafruit IO 帳密分開；AIO 帳密在成功連線後由網站存入 `localStorage`，下次登入進入儀表板時自動連線。可在 Adafruit IO 卡片按「中斷雲端」暫停同步，或按「清除記住的帳號與金鑰」移除本機資料。
+使用 BLE 時，手機與 ESP32 需在藍牙範圍內；無線感測同步及警報命令不依賴 Wi-Fi／Adafruit IO。若選用雲端遠端連線，ESP32 與手機各自需能連上網際網路，不必使用同一個 Wi-Fi。網站登入畫面「記住帳號」只記住網站登入帳號，與 Adafruit IO 帳密分開；AIO 帳密在成功連線後由網站存入 `localStorage`。可在 Adafruit IO 卡片按「中斷雲端」暫停同步，或按「清除記住的帳號與金鑰」移除本機資料。
 
 ## 序列埠監控（可選）
 
@@ -119,8 +119,8 @@ USB 序列埠每秒輸出一次系統狀態快照，包含 Wi-Fi 狀態碼／IP�
 
 ## 目前程式狀態
 
-- 已啟用：Wi-Fi／手錶首頁／地圖測試模式；完整韌體支援 GPS UART2、MPU6050 跌倒判斷、BLE 即時感測資料與 SOS／解除指令、LED／蜂鳴器警報、Adafruit IO 即時資料上傳，以及 ST7735 地圖顯示。手機網站只透過 Adafruit IO 同步，不使用韌體 BLE。完整模式自動使用台灣魯地圖／等高線或其他地區 OpenStreetMap；測試模式可選 OpenStreetMap、魯地圖或 Esri 衛星圖。
-- 手機網站只支援 Adafruit IO 雲端連線，透過網際網路讀取資料及傳送命令；網站不使用 BLE。ESP32 韌體仍保留 BLE 服務供其他用戶端使用。
+- 已啟用：Wi-Fi／手錶首頁／地圖測試模式；完整韌體支援 GPS UART2、MPU6050 跌倒判斷、BLE 即時感測資料與 SOS／解除指令、LED／蜂鳴器警報、Adafruit IO 即時資料上傳，以及 ST7735 地圖顯示。手機網站優先支援 BLE 近距離即時同步，Adafruit IO 可選作遠端備援。完整模式自動使用台灣魯地圖／等高線或其他地區 OpenStreetMap；測試模式可選 OpenStreetMap、魯地圖或 Esri 衛星圖。
+- 手機網站的 BLE 即時感測和警報命令需 HTTPS／localhost 及支援 Web Bluetooth 的瀏覽器；BLE 連線期間會暫停 Adafruit IO 輪詢。
 - 若尚未建立 Adafruit IO 加速度 feeds，網站會略過尚不存在的選用加速度資料；需建立該三個 feed 才能使用雲端加速度圖表。
 - PlatformIO 編譯的程式是 `src/main.cpp`。
 

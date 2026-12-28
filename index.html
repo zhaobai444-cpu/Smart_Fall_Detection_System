@@ -1949,7 +1949,7 @@
             </div>
             <div class="mi-card" id="bluetoothCard">
                 <h3>🔵 ESP32 藍牙即時同步</h3>
-                <p id="bluetoothStatus" role="status">尚未連線；透過藍牙同步 GPS、跌倒警報、三軸加速度、角速度、溫度與裝置 Wi-Fi 狀態。</p>
+                <p id="bluetoothStatus" role="status">尚未連線；連線後以藍牙即時同步 MPU6050 三軸加速度、折線圖、角速度與溫度，並可傳送警報解除命令。</p>
                 <div class="connection-actions">
                     <button type="button" id="connectBluetoothButton">連接 ESP32 藍牙</button>
                     <button type="button" id="disconnectBluetoothButton" disabled>中斷藍牙</button>
@@ -1958,8 +1958,8 @@
             </div>
             <div class="mi-card" id="cloudCard">
                 <h3>☁️ Adafruit IO 遠端連線</h3>
-                <p id="cloudStatus" role="status">雲端連線為遠端替代方式；附近的 ESP32 可直接使用上方藍牙連線，不需要 Adafruit IO。</p>
-                <p class="cloud-security-note">建立 fall-latitude、fall-longitude、fall-gps-valid、fall-alarm、fall-command 與 fall-accel-x-g、fall-accel-y-g、fall-accel-z-g feeds，可透過雲端同步 GPS、跌倒警報與三軸加速度。藍牙連線另可同步角速度、溫度及裝置 Wi-Fi 狀態。下方輸入 AIO 帳號／金鑰後按「連線雲端」。</p>
+                <p id="cloudStatus" role="status">雲端持續同步 GPS、警報與遠端資料；藍牙連線時 MPU6050 感測值與折線圖改用藍牙即時更新。</p>
+                <p class="cloud-security-note">建立 fall-latitude、fall-longitude、fall-gps-valid、fall-alarm、fall-command 與 fall-accel-x-g、fall-accel-y-g、fall-accel-z-g feeds，可透過雲端同步 GPS、警報與三軸加速度。藍牙連線期間，三軸加速度、折線圖、角速度、溫度與解除警報命令優先使用藍牙；雲端仍會繼續同步其他資料。下方輸入 AIO 帳號／金鑰後按「連線雲端」。</p>
                 <form id="cloudCredentialForm" class="cloud-credentials" autocomplete="off">
                     <label for="aioUsername">Adafruit IO 帳號</label>
                     <input id="aioUsername" name="username" type="text" autocomplete="off" spellcheck="false" required>
@@ -2032,7 +2032,7 @@
             </div>
             <div class="mi-card" id="accelerationChartCard">
                 <h3>📊 三軸加速度折線圖</h3>
-                <p class="card-subtitle" id="chartStatus">尚未收到真實感測資料。</p>
+                <p class="card-subtitle" id="chartStatus">藍牙即時資料約每秒 10 筆；雲端更新較慢。時間軸單位為秒。</p>
                 <div class="acceleration-chart-wrap">
                     <canvas id="accelerationChart" role="img" aria-label="X、Y、Z 三軸加速度折線圖，單位為 g"></canvas>
                 </div>
@@ -3897,6 +3897,8 @@ let lastReverseGeocodeKey = null;
 let reverseGeocodeRequestId = 0;
 let lastReverseGeocodeAt = 0;
 const accelerationHistory = [];
+const ACCELERATION_HISTORY_LIMIT = 100;
+let accelerationHistorySource = null;
 let phoneLocationMarker = null;
 let esp32LocationMarker = null;
 let streetViewMarker = null;
@@ -3994,8 +3996,10 @@ function renderAccelerationChart() {
     const bounds = canvas.getBoundingClientRect();
     if (!bounds.width || !bounds.height) return;
     const scale = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.round(bounds.width * scale);
-    canvas.height = Math.round(bounds.height * scale);
+    const pixelWidth = Math.round(bounds.width * scale);
+    const pixelHeight = Math.round(bounds.height * scale);
+    if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+    if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
     const context = canvas.getContext('2d');
     context.setTransform(scale, 0, 0, scale, 0, 0);
     const width = bounds.width;
@@ -4004,6 +4008,13 @@ function renderAccelerationChart() {
     const plotWidth = width - padding.left - padding.right;
     const plotHeight = height - padding.top - padding.bottom;
     context.clearRect(0, 0, width, height);
+    const firstSampleAt = accelerationHistory.length
+        ? accelerationHistory[0].timestamp.getTime()
+        : 0;
+    const latestSampleAt = accelerationHistory.length
+        ? accelerationHistory[accelerationHistory.length - 1].timestamp.getTime()
+        : firstSampleAt;
+    const historyDurationMs = Math.max(1, latestSampleAt - firstSampleAt);
 
     const values = accelerationHistory.flatMap(sample => [sample.x, sample.y, sample.z]);
     const maximum = Math.max(1, ...values.map(value => Math.abs(value)));
@@ -4028,8 +4039,9 @@ function renderAccelerationChart() {
     context.textAlign = 'center';
     context.textBaseline = 'top';
     context.fillStyle = '#68717d';
-    context.fillText('較早', padding.left, height - padding.bottom + 8);
-    context.fillText('最新', width - padding.right, height - padding.bottom + 8);
+    context.fillText(`-${(historyDurationMs / 1000).toFixed(0)} 秒`, padding.left, height - padding.bottom + 8);
+    context.fillText(`-${(historyDurationMs / 2000).toFixed(1)} 秒`, padding.left + plotWidth / 2, height - padding.bottom + 8);
+    context.fillText('0 秒', width - padding.right, height - padding.bottom + 8);
 
     if (!accelerationHistory.length) {
         context.textAlign = 'center';
@@ -4051,7 +4063,8 @@ function renderAccelerationChart() {
         accelerationHistory.forEach((sample, index) => {
             const x = accelerationHistory.length === 1
                 ? padding.left + plotWidth / 2
-                : padding.left + index / (accelerationHistory.length - 1) * plotWidth;
+                : padding.left + (sample.timestamp.getTime() - firstSampleAt) /
+                    historyDurationMs * plotWidth;
             const y = toY(sample[axis]);
             if (index === 0) context.moveTo(x, y);
             else context.lineTo(x, y);
@@ -4067,6 +4080,11 @@ function updateAccelerationReadings(data) {
         document.getElementById(axisIds[index]).textContent =
             Number.isFinite(value) ? value.toFixed(3) : '--';
     });
+
+    if (data.source && accelerationHistorySource !== data.source) {
+        accelerationHistory.length = 0;
+        accelerationHistorySource = data.source;
+    }
 
     const magnitude = axes.every(Number.isFinite)
         ? Math.hypot(...axes)
@@ -4086,10 +4104,21 @@ function updateAccelerationReadings(data) {
     } else {
         const timestamp = new Date();
         accelerationHistory.push({ x: axes[0], y: axes[1], z: axes[2], timestamp });
-        if (accelerationHistory.length > 60) accelerationHistory.shift();
+        if (accelerationHistory.length > ACCELERATION_HISTORY_LIMIT) {
+            accelerationHistory.shift();
+        }
         sensorStatus.textContent = `已收到三軸加速度資料｜合成加速度 ${magnitude.toFixed(3)} g｜更新時間 ${timestamp.toLocaleTimeString('zh-TW')}`;
+        const historyDurationSeconds = accelerationHistory.length > 1
+            ? (timestamp.getTime() -
+                accelerationHistory[0].timestamp.getTime()) / 1000
+            : 0;
+        const sourceLabel = data.source === 'bluetooth'
+            ? 'BLE 即時'
+            : data.source === 'cloud' ? 'Adafruit IO 雲端' : '裝置';
         document.getElementById('chartStatus').textContent =
-            `顯示最近 ${accelerationHistory.length} 筆真實資料；單位：g。`;
+            `${sourceLabel}｜最近 ${historyDurationSeconds.toFixed(1)} 秒、` +
+            `${accelerationHistory.length} 筆真實資料；時間軸單位：秒，` +
+            `加速度單位：g。`;
     }
     renderAccelerationChart();
 }
@@ -4110,7 +4139,9 @@ function updateGyroscopeReadings(data) {
     } else if (axes.every(Number.isFinite) && Number.isFinite(data.temperature)) {
         status.textContent = `角速度與溫度資料已更新｜${new Date().toLocaleTimeString('zh-TW')}`;
     } else {
-        status.textContent = 'Adafruit IO 雲端目前只提供三軸加速度，沒有角速度與溫度 feeds。';
+        status.textContent = data.source === 'cloud'
+            ? '雲端只同步加速度；請連接上方 ESP32 藍牙，即時查看角速度與溫度。'
+            : '尚未收到有效的 MPU6050 角速度與溫度資料。';
     }
 }
 
@@ -4387,7 +4418,7 @@ function updateCommandButtonState() {
         !cloudSession && !bluetoothSession;
     const cloudStatusValue = document.getElementById('wifiStatusValue');
     const connectionLabel = bluetoothSession
-        ? '藍牙即時連線'
+        ? cloudSession ? 'BLE 感測＋雲端同步' : '藍牙即時感測'
         : cloudSession ? 'Adafruit IO 雲端' : '尚未連線';
     cloudStatusValue.textContent = connectionLabel;
     document.getElementById('wifiStatusTile').className =
@@ -4413,6 +4444,7 @@ function decodeBluetoothTelemetry(value) {
         gpsValid: Boolean(flags & 0x01),
         fall: Boolean(flags & 0x02),
         mpuReady: Boolean(flags & 0x04),
+        source: 'bluetooth',
         accelX: readFloat(9),
         accelY: readFloat(13),
         accelZ: readFloat(17),
@@ -4453,6 +4485,7 @@ function handleBluetoothDisconnect(event) {
     if (!bluetoothSession || bluetoothSession.device !== event.target) return;
     const session = bluetoothSession;
     bluetoothSession = null;
+    if (cloudSession) void refreshCloudStatus();
     const pendingLog = session.logDecoder.decode();
     if (pendingLog) appendSerialOutput(pendingLog);
     document.getElementById('bluetoothStatus').textContent = 'ESP32 藍牙已中斷。';
@@ -4523,6 +4556,7 @@ async function connectBluetoothMonitor() {
             status.style.color = '#ff8b95';
         }
         bluetoothSession = null;
+        if (cloudSession) void refreshCloudStatus();
         updateCommandButtonState();
     } finally {
         connectButton.disabled = Boolean(bluetoothSession);
@@ -4533,6 +4567,7 @@ function disconnectBluetoothMonitor() {
     const session = bluetoothSession;
     if (!session) return;
     bluetoothSession = null;
+    if (cloudSession) void refreshCloudStatus();
     const pendingLog = session.logDecoder.decode();
     if (pendingLog) appendSerialOutput(pendingLog);
     if (session.device.gatt && session.device.gatt.connected) {
@@ -4583,7 +4618,7 @@ function renderDeviceStatus(data) {
         `device-status-tile ${hasGps ? 'is-safe' : ''}`;
     const wifiValue = document.getElementById('wifiStatusValue');
     const wifiLabel = bluetoothSession
-        ? '藍牙即時同步'
+        ? cloudSession ? 'BLE 感測＋雲端同步' : '藍牙即時感測'
         : cloudSession ? 'Adafruit IO 雲端' : '尚未連線';
     const wifiClass = bluetoothSession || cloudSession ? 'is-safe' : '';
     wifiValue.textContent = wifiLabel;
@@ -4626,8 +4661,10 @@ function renderDeviceStatus(data) {
     statusText.style.color = data.fall ? '#ff7b88' : fallKnown ? '#73dfb0' : '#adbad0';
     statusCard.className = `mi-card ${data.fall ? 'status-danger' : fallKnown ? 'status-safe' : ''}`;
     addressCard.className = `mi-card ${data.fall ? 'status-danger' : ''}`;
-    updateAccelerationReadings(data);
-    updateGyroscopeReadings(data);
+    if (data.source !== 'cloud' || !bluetoothSession) {
+        updateAccelerationReadings(data);
+        updateGyroscopeReadings(data);
+    }
 }
 
 async function requestAio(path, options = {}) {
@@ -4694,6 +4731,7 @@ async function fetchCloudStatus() {
         gpsValid,
         fall: alarmValue === true || alarmValue === 1
             || alarmValue === '1' || alarmValue === 'true',
+        source: 'cloud',
         accelX: accelXValue === null ? null : Number(accelXValue),
         accelY: accelYValue === null ? null : Number(accelYValue),
         accelZ: accelZValue === null ? null : Number(accelZValue)
@@ -4704,7 +4742,7 @@ async function fetchCloudStatus() {
     if (gpsValid && !isValidCoordinate(lat, lng)) {
         throw new Error('GPS 已標示有效，但雲端沒有有效的經緯度資料。');
     }
-    if (!bluetoothSession) renderDeviceStatus(data);
+    renderDeviceStatus(data);
 }
 
 async function refreshCloudStatus() {
@@ -4719,6 +4757,16 @@ async function refreshCloudStatus() {
         const status = document.getElementById('cloudStatus');
         status.textContent = `雲端資料讀取失敗：${error.message}`;
         status.style.color = '#ff8b95';
+    }
+}
+
+function updateCloudPolling() {
+    if (cloudPollTimer !== null) {
+        window.clearInterval(cloudPollTimer);
+        cloudPollTimer = null;
+    }
+    if (cloudSession) {
+        cloudPollTimer = window.setInterval(refreshCloudStatus, 15000);
     }
 }
 
@@ -4783,7 +4831,7 @@ async function connectAio(isAutomatic = false) {
             status.textContent = '雲端已連線，但無法記住帳密；下次請手動輸入。';
             status.style.color = '#ffd27a';
         }
-        cloudPollTimer = window.setInterval(refreshCloudStatus, 15000);
+        updateCloudPolling();
         if (!isAutomatic) playUiSound('connect');
     } catch (error) {
         disconnectAio(false);
@@ -4856,9 +4904,17 @@ async function sendDeviceCommand(command) {
     }
     try {
         if (bluetoothSession) {
-            await bluetoothSession.commandCharacteristic.writeValue(
-                new TextEncoder().encode(command)
-            );
+            const characteristic = bluetoothSession.commandCharacteristic;
+            const commandValue = new TextEncoder().encode(command);
+            if (characteristic.properties.write &&
+                typeof characteristic.writeValueWithResponse === 'function') {
+                await characteristic.writeValueWithResponse(commandValue);
+            } else if (characteristic.properties.writeWithoutResponse &&
+                typeof characteristic.writeValueWithoutResponse === 'function') {
+                await characteristic.writeValueWithoutResponse(commandValue);
+            } else {
+                throw new Error('ESP32 藍牙命令特徵不支援寫入。');
+            }
             document.getElementById('miStatus').textContent = command === 'SOS'
                 ? '已透過藍牙傳送 SOS 求救命令，等待 ESP32 回報。'
                 : '已透過藍牙傳送解除警報命令，等待 ESP32 回報。';

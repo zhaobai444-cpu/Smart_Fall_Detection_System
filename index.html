@@ -4409,7 +4409,7 @@ function requestPhoneLocation() {
 
 function updateCommandButtonState() {
     document.getElementById('clearAlarmButton').disabled =
-        !bluetoothSession;
+        !bluetoothSession || !bluetoothSession.commandCharacteristic;
     const cloudStatusValue = document.getElementById('wifiStatusValue');
     const connectionLabel = bluetoothSession ? '藍牙即時裝置狀態' : '等待藍牙連線';
     cloudStatusValue.textContent = connectionLabel;
@@ -4453,15 +4453,46 @@ function decodeBluetoothTelemetry(value) {
 function handleBluetoothTelemetry(event) {
     if (!bluetoothSession) return;
     try {
-        renderDeviceStatus(decodeBluetoothTelemetry(event.target.value));
+        const data = decodeBluetoothTelemetry(event.target.value);
+        bluetoothSession.lastTelemetryAt = Date.now();
+        renderDeviceStatus(data);
         const status = document.getElementById('bluetoothStatus');
-        status.textContent = '藍牙已連線，裝置資料即時同步中。';
+        status.textContent = bluetoothSession.notificationsEnabled
+            ? '藍牙已連線，裝置資料即時同步中。'
+            : '藍牙已連線，正透過藍牙讀取裝置資料。';
         status.style.color = '#73dfb0';
     } catch (error) {
         console.error('解析 ESP32 藍牙資料失敗。', error);
         const status = document.getElementById('bluetoothStatus');
         status.textContent = `藍牙資料讀取失敗：${error.message}`;
         status.style.color = '#ff8b95';
+    }
+}
+
+async function pollBluetoothTelemetry(session) {
+    if (bluetoothSession !== session ||
+        !session.device.gatt.connected ||
+        session.telemetryReadPending ||
+        (session.notificationsEnabled &&
+            Date.now() - session.lastTelemetryAt < 1000)) {
+        return;
+    }
+
+    session.telemetryReadPending = true;
+    try {
+        const value = await session.dataCharacteristic.readValue();
+        handleBluetoothTelemetry({ target: { value } });
+    } catch (error) {
+        const now = Date.now();
+        if (!session.lastReadErrorAt || now - session.lastReadErrorAt >= 5000) {
+            console.warn('BLE 通知未更新，讀取感測資料備援失敗。', error);
+            session.lastReadErrorAt = now;
+        }
+        const status = document.getElementById('bluetoothStatus');
+        status.textContent = `藍牙仍連線，但讀取感測資料失敗：${error.message}`;
+        status.style.color = '#ff8b95';
+    } finally {
+        session.telemetryReadPending = false;
     }
 }
 
@@ -4477,6 +4508,9 @@ function handleBluetoothDisconnect(event) {
     if (!bluetoothSession || bluetoothSession.device !== event.target) return;
     const session = bluetoothSession;
     bluetoothSession = null;
+    if (session.telemetryPollingTimer !== null) {
+        window.clearInterval(session.telemetryPollingTimer);
+    }
     clearBluetoothTelemetry();
     const pendingLog = session.logDecoder.decode();
     if (pendingLog) appendSerialOutput(pendingLog);
@@ -4516,27 +4550,70 @@ async function connectBluetoothMonitor() {
         const server = await device.gatt.connect();
         const service = await server.getPrimaryService(BLE_UUIDS.service);
         const dataCharacteristic = await service.getCharacteristic(BLE_UUIDS.data);
-        const commandCharacteristic = await service.getCharacteristic(BLE_UUIDS.command);
-        const logCharacteristic = await service.getCharacteristic(BLE_UUIDS.log);
+        let commandCharacteristic = null;
+        let logCharacteristic = null;
+        try {
+            commandCharacteristic =
+                await service.getCharacteristic(BLE_UUIDS.command);
+        } catch (error) {
+            console.warn('BLE 命令特徵無法使用；感測資料仍可讀取。', error);
+        }
+        try {
+            logCharacteristic = await service.getCharacteristic(BLE_UUIDS.log);
+        } catch (error) {
+            console.warn('BLE 日誌特徵無法使用；感測資料仍可讀取。', error);
+        }
         bluetoothSession = {
             device,
+            dataCharacteristic,
             commandCharacteristic,
-            logDecoder: new TextDecoder()
+            logDecoder: new TextDecoder(),
+            lastTelemetryAt: 0,
+            lastReadErrorAt: 0,
+            telemetryReadPending: false,
+            telemetryPollingTimer: null,
+            notificationsEnabled: false
         };
+        setBluetoothTelemetryWaiting();
         dataCharacteristic.addEventListener(
             'characteristicvaluechanged',
             handleBluetoothTelemetry
         );
-        logCharacteristic.addEventListener(
-            'characteristicvaluechanged',
-            handleBluetoothLog
-        );
-        await dataCharacteristic.startNotifications();
-        await logCharacteristic.startNotifications();
-        handleBluetoothTelemetry({ target: { value: await dataCharacteristic.readValue() } });
+        try {
+            await dataCharacteristic.startNotifications();
+            bluetoothSession.notificationsEnabled = true;
+        } catch (error) {
+            console.warn('BLE 感測通知無法啟動，將改用 BLE 讀取。', error);
+            status.textContent = '藍牙已連線；通知不可用，正在啟用藍牙讀取備援。';
+            status.style.color = '#ffd27a';
+        }
         document.getElementById('disconnectBluetoothButton').disabled = false;
         updateCommandButtonState();
         playUiSound('connect');
+        try {
+            handleBluetoothTelemetry({
+                target: { value: await dataCharacteristic.readValue() }
+            });
+        } catch (error) {
+            console.warn('BLE 初始感測資料讀取失敗，將繼續等待資料。', error);
+            status.textContent = `藍牙已連線，等待感測資料：${error.message}`;
+            status.style.color = '#ffd27a';
+        }
+        const session = bluetoothSession;
+        session.telemetryPollingTimer = window.setInterval(() => {
+            void pollBluetoothTelemetry(session);
+        }, 500);
+        if (logCharacteristic) {
+            logCharacteristic.addEventListener(
+                'characteristicvaluechanged',
+                handleBluetoothLog
+            );
+            try {
+                await logCharacteristic.startNotifications();
+            } catch (error) {
+                console.warn('BLE 日誌通知無法啟動。', error);
+            }
+        }
     } catch (error) {
         if (device && device.gatt && device.gatt.connected) device.gatt.disconnect();
         if (error.name === 'NotFoundError') {
@@ -4546,6 +4623,10 @@ async function connectBluetoothMonitor() {
             console.error('連接 ESP32 藍牙失敗。', error);
             status.textContent = `藍牙連線失敗：${error.message || '請確認裝置已開機並在附近。'}`;
             status.style.color = '#ff8b95';
+        }
+        if (bluetoothSession &&
+            bluetoothSession.telemetryPollingTimer !== null) {
+            window.clearInterval(bluetoothSession.telemetryPollingTimer);
         }
         bluetoothSession = null;
         clearBluetoothTelemetry();
@@ -4559,6 +4640,9 @@ function disconnectBluetoothMonitor() {
     const session = bluetoothSession;
     if (!session) return;
     bluetoothSession = null;
+    if (session.telemetryPollingTimer !== null) {
+        window.clearInterval(session.telemetryPollingTimer);
+    }
     clearBluetoothTelemetry();
     const pendingLog = session.logDecoder.decode();
     if (pendingLog) appendSerialOutput(pendingLog);
@@ -4607,6 +4691,24 @@ function clearBluetoothTelemetry() {
     esp32Coordinates = null;
     updateLocationMap();
     renderAccelerationChart();
+}
+
+function setBluetoothTelemetryWaiting() {
+    document.getElementById('sensorStatus').textContent =
+        '藍牙已連線，等待 MPU6050 加速度資料。';
+    document.getElementById('chartStatus').textContent =
+        '藍牙已連線，等待第一筆加速度資料。';
+    document.getElementById('gyroscopeStatus').textContent =
+        '藍牙已連線，等待角速度與溫度資料。';
+    document.getElementById('deviceDetails').textContent =
+        '藍牙已連線，等待裝置狀態資料。';
+    document.getElementById('miAddress').textContent =
+        '藍牙已連線，等待 GPS 定位資料。';
+    document.getElementById('gpsStatusValue').textContent = '等待藍牙資料';
+    document.getElementById('deviceWifiStatusValue').textContent = '等待藍牙資料';
+    document.getElementById('alarmStatusValue').textContent = '等待藍牙資料';
+    document.getElementById('miStatus').textContent =
+        '藍牙已連線，等待裝置警報狀態。';
 }
 
 function renderDeviceStatus(data) {

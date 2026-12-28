@@ -1,4 +1,4 @@
-const CACHE_NAME = 'smart-fall-static-v6';
+const CACHE_NAME = 'smart-fall-static-v7';
 const APP_SHELL = [
   './',
   './index.html',
@@ -52,6 +52,7 @@ self.addEventListener('fetch', event => {
 
 self.addEventListener('notificationclick', event => {
   const notificationData = event.notification.data || {};
+  const notificationKind = notificationData.type || 'fall';
   event.notification.close();
   event.waitUntil((async () => {
     const appUrl = notificationData.url || self.registration.scope;
@@ -66,6 +67,8 @@ self.addEventListener('notificationclick', event => {
       await appClient.focus();
       appClient.postMessage({
         type: 'fall-alert-notification-click',
+        notificationKind,
+        message: notificationData.message,
         gpsValid: notificationData.gpsValid === true,
         lat: notificationData.lat,
         lng: notificationData.lng
@@ -73,7 +76,10 @@ self.addEventListener('notificationclick', event => {
       return;
     }
     const alertUrl = new URL(appUrl);
-    alertUrl.searchParams.set('fall-alert', '1');
+    alertUrl.searchParams.set(
+      notificationKind === 'device-error' ? 'device-alert' : 'fall-alert',
+      '1'
+    );
     await self.clients.openWindow(alertUrl.href);
   })());
 });

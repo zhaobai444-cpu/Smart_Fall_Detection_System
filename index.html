@@ -2100,7 +2100,17 @@
             手機鎖定或瀏覽器在背景暫停時，網站不能強制喚醒螢幕、解鎖手機或自動開啟頁面。請允許系統通知；點擊通知可返回此警示。
         </p>
     </dialog>
-
+    <dialog class="help-dialog fall-alert-dialog" id="deviceIssueDialog"
+        aria-labelledby="deviceIssueTitle" aria-describedby="deviceIssueMessage" aria-modal="true">
+        <p class="fall-alert-kicker">設備異常</p>
+        <h2 id="deviceIssueTitle">⚠️ 裝置狀態異常</h2>
+        <p id="deviceIssueMessage" role="alert"></p>
+        <button class="fall-alert-action fall-alert-clear" id="deviceIssueAcknowledge"
+            type="button">我知道了</button>
+        <p class="fall-alert-note">
+            系統通知、震動與音效會受手機設定和瀏覽器支援限制；網頁無法強制解鎖手機或在關閉後持續監聽藍牙。
+        </p>
+    </dialog>
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/0.152.2/three.min.js"></script>
     <!-- 💡 頁面互動與動畫程式 -->
@@ -4505,6 +4515,8 @@ async function requestFallNotificationPermission() {
 
 function showFallAlertDialog(data) {
     const dialog = document.getElementById('fallAlertDialog');
+    const issueDialog = document.getElementById('deviceIssueDialog');
+    if (issueDialog.open) issueDialog.close();
     if (!dialog.open) showEmergencyDashboard();
     const location = document.getElementById('fallAlertLocation');
     const hasGps = data.gpsValid === true &&
@@ -4559,9 +4571,11 @@ async function showFallSystemNotification(data, session) {
             tag: 'smart-fall-detection-alert',
             renotify: true,
             requireInteraction: true,
+            silent: false,
             vibrate: [700, 250, 700, 250, 700],
             timestamp: Date.now(),
             data: {
+                type: 'fall',
                 url: new URL('./', window.location.href).href,
                 gpsValid: hasGps,
                 lat: hasGps ? data.lat : null,
@@ -4574,6 +4588,64 @@ async function showFallSystemNotification(data, session) {
         status.textContent = `藍牙已連線，但系統通知失敗：${error.message}`;
         status.style.color = '#ffd27a';
     }
+}
+
+function getDeviceIssue(data) {
+    if (data.mpuReady === false) {
+        return 'MPU6050 感測器未就緒，請檢查感測器接線與供電。';
+    }
+    if (data.wifiStarted === true && data.wifiConnected === false) {
+        return 'ESP32 Wi-Fi 尚未連線，天氣與雲端功能可能無法更新。';
+    }
+    return null;
+}
+
+function showDeviceIssueDialog(message) {
+    if (document.getElementById('fallAlertDialog').open) return;
+    document.getElementById('deviceIssueMessage').textContent = message;
+    const dialog = document.getElementById('deviceIssueDialog');
+    if (!dialog.open) dialog.showModal();
+}
+
+async function showDeviceIssueSystemNotification(message, session) {
+    if (session.notificationPermission !== 'granted' ||
+        !('serviceWorker' in navigator) ||
+        Notification.permission !== 'granted') {
+        return;
+    }
+
+    try {
+        const registration = await navigator.serviceWorker.getRegistration();
+        if (!registration) {
+            throw new Error('Service Worker 尚未註冊，請確認網站使用 HTTPS。');
+        }
+        if (!registration.active) await navigator.serviceWorker.ready;
+        await registration.showNotification('⚠️ 裝置狀態異常', {
+            body: message,
+            icon: './icons/app-icon.svg',
+            badge: './icons/app-icon.svg',
+            tag: 'smart-fall-device-error',
+            renotify: true,
+            requireInteraction: true,
+            silent: false,
+            vibrate: [500, 200, 500, 200, 500],
+            timestamp: Date.now(),
+            data: {
+                type: 'device-error',
+                message,
+                url: new URL('./', window.location.href).href
+            }
+        });
+    } catch (error) {
+        console.error('顯示設備異常系統通知失敗。', error);
+        const status = document.getElementById('bluetoothStatus');
+        status.textContent = `裝置異常通知失敗：${error.message}`;
+        status.style.color = '#ffd27a';
+    }
+}
+
+function vibrateForAlert(pattern) {
+    if (typeof navigator.vibrate === 'function') navigator.vibrate(pattern);
 }
 
 function decodeBluetoothTelemetry(value) {
@@ -4620,12 +4692,29 @@ function handleBluetoothTelemetry(event) {
             justFell = data.fall && !session.lastFallActive;
             session.lastFallActive = data.fall;
         }
+        const deviceIssue = getDeviceIssue(data);
+        const deviceIssueChanged =
+            deviceIssue !== null && deviceIssue !== session.lastDeviceIssue;
+        session.lastDeviceIssue = deviceIssue;
+        if (deviceIssue === null) session.acknowledgedDeviceIssue = null;
         renderDeviceStatus(data);
         if (data.fall) {
-            if (justFell) void showFallSystemNotification(data, session);
+            if (justFell) {
+                void showFallSystemNotification(data, session);
+                vibrateForAlert([700, 250, 700, 250, 700]);
+            }
             showFallAlertDialog(data);
         } else {
             closeFallAlertDialog();
+            if (deviceIssueChanged) {
+                void showDeviceIssueSystemNotification(deviceIssue, session);
+                vibrateForAlert([500, 200, 500, 200, 500]);
+                playUiSound('error');
+            }
+            if (deviceIssue &&
+                session.acknowledgedDeviceIssue !== deviceIssue) {
+                showDeviceIssueDialog(deviceIssue);
+            }
         }
         const status = document.getElementById('bluetoothStatus');
         const connectionStatus = bluetoothSession.notificationsEnabled
@@ -4761,7 +4850,9 @@ async function connectBluetoothMonitor() {
             telemetryPollingTimer: null,
             notificationsEnabled: false,
             notificationPermission,
-            lastFallActive: false
+            lastFallActive: false,
+            lastDeviceIssue: null,
+            acknowledgedDeviceIssue: null
         };
         setBluetoothTelemetryWaiting();
         dataCharacteristic.addEventListener(
@@ -5351,6 +5442,16 @@ document.getElementById('fallAlertClearButton').addEventListener('click', async 
 document.getElementById('fallAlertDialog').addEventListener('cancel', event => {
     event.preventDefault();
 });
+document.getElementById('deviceIssueAcknowledge').addEventListener('click', () => {
+    if (bluetoothSession) {
+        bluetoothSession.acknowledgedDeviceIssue =
+            bluetoothSession.lastDeviceIssue;
+    }
+    document.getElementById('deviceIssueDialog').close();
+});
+document.getElementById('deviceIssueDialog').addEventListener('cancel', event => {
+    event.preventDefault();
+});
 restoreAioCredentials();
 if ('serviceWorker' in navigator) {
     navigator.serviceWorker.addEventListener('message', event => {
@@ -5361,6 +5462,12 @@ if ('serviceWorker' in navigator) {
             isValidCoordinate(event.data.lat, event.data.lng)) {
             esp32Coordinates = { lat: event.data.lat, lng: event.data.lng };
             updateLocationMap();
+        }
+        if (event.data.notificationKind === 'device-error') {
+            showDeviceIssueDialog(
+                event.data.message || 'ESP32 回報設備狀態異常。'
+            );
+            return;
         }
         showFallAlertDialog({
             fall: true,
@@ -5375,6 +5482,12 @@ if (new URLSearchParams(window.location.search).get('fall-alert') === '1') {
     cleanUrl.searchParams.delete('fall-alert');
     window.history.replaceState(null, '', cleanUrl);
     showFallAlertDialog({ fall: true, gpsValid: false, lat: null, lng: null });
+}
+if (new URLSearchParams(window.location.search).get('device-alert') === '1') {
+    const cleanUrl = new URL(window.location.href);
+    cleanUrl.searchParams.delete('device-alert');
+    window.history.replaceState(null, '', cleanUrl);
+    showDeviceIssueDialog('ESP32 回報設備狀態異常。');
 }
 document.addEventListener('click', event => {
     if (!(event.target instanceof Element)) return;

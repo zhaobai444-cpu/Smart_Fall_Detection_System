@@ -17,6 +17,7 @@
 #include <time.h>
 #include <atomic>
 #include <cmath>
+#include <cctype>
 #include <cstring>
 #include <cstdlib>
 #include <string>
@@ -66,6 +67,9 @@ static constexpr unsigned long AIO_PUBLISH_INTERVAL_MS = 15000;
 static constexpr unsigned long AIO_RETRY_INTERVAL_MS = 5000;
 static constexpr unsigned long WEATHER_REFRESH_INTERVAL_MS = 600000;
 static constexpr unsigned long WEATHER_RETRY_INTERVAL_MS = 15000;
+static constexpr unsigned long WEATHER_TASK_RETRY_INTERVAL_MS = 5000;
+static constexpr unsigned long WEATHER_HTTP_TIMEOUT_MS = 8000;
+static constexpr size_t WEATHER_MAX_RESPONSE_BYTES = 2304;
 // mbedTLS needs two 16 KiB record buffers plus setup headroom.
 static constexpr size_t WEATHER_TLS_MIN_BLOCK_BYTES = 33 * 1024;
 static constexpr unsigned long WIFI_STARTUP_HOME_DELAY_MS = 3000;
@@ -411,17 +415,18 @@ bool parseFirstClockValue(const char* object, const char* objectEnd,
   return true;
 }
 
-bool parseWeatherResponse(const String& response,
+bool parseWeatherResponse(const char* response,
                           TftDisplay::WeatherData& reading) {
+  if (response == nullptr) return false;
   const char* current;
   const char* currentEnd;
   const char* hourly;
   const char* hourlyEnd;
   const char* daily;
   const char* dailyEnd;
-  if (!findJsonObject(response.c_str(), "current", current, currentEnd) ||
-      !findJsonObject(response.c_str(), "hourly", hourly, hourlyEnd) ||
-      !findJsonObject(response.c_str(), "daily", daily, dailyEnd)) {
+  if (!findJsonObject(response, "current", current, currentEnd) ||
+      !findJsonObject(response, "hourly", hourly, hourlyEnd) ||
+      !findJsonObject(response, "daily", daily, dailyEnd)) {
     return false;
   }
 
@@ -512,12 +517,175 @@ bool parseWeatherResponse(const String& response,
   return true;
 }
 
+bool weatherDeadlineActive(unsigned long deadline) {
+  return static_cast<int32_t>(millis() - deadline) < 0;
+}
+
+bool readWeatherLine(WiFiClientSecure& client, char* line, size_t capacity,
+                    unsigned long deadline) {
+  if (line == nullptr || capacity < 2) return false;
+  size_t length = 0;
+  while (weatherDeadlineActive(deadline)) {
+    const int value = client.read();
+    if (value < 0) {
+      if (!client.connected()) return false;
+      delay(1);
+      continue;
+    }
+    if (value == '\n') {
+      if (length > 0 && line[length - 1] == '\r') --length;
+      line[length] = '\0';
+      return true;
+    }
+    if (length + 1 >= capacity) return false;
+    line[length++] = static_cast<char>(value);
+  }
+  return false;
+}
+
+bool readWeatherBytes(WiFiClientSecure& client, uint8_t* buffer, size_t length,
+                      unsigned long deadline) {
+  size_t received = 0;
+  while (received < length && weatherDeadlineActive(deadline)) {
+    const int count = client.read(buffer + received, length - received);
+    if (count < 0) return false;
+    if (count == 0) {
+      if (!client.connected()) return false;
+      delay(1);
+      continue;
+    }
+    received += static_cast<size_t>(count);
+  }
+  return received == length;
+}
+
+bool weatherHeaderStartsWith(const char* line, const char* prefix) {
+  while (*prefix != '\0') {
+    if (*line == '\0' ||
+        tolower(static_cast<unsigned char>(*line)) !=
+            tolower(static_cast<unsigned char>(*prefix))) {
+      return false;
+    }
+    ++line;
+    ++prefix;
+  }
+  return true;
+}
+
+bool weatherHeaderContains(const char* value, const char* token) {
+  const size_t tokenLength = strlen(token);
+  for (; *value != '\0'; ++value) {
+    size_t index = 0;
+    while (index < tokenLength &&
+           value[index] != '\0' &&
+           tolower(static_cast<unsigned char>(value[index])) ==
+               tolower(static_cast<unsigned char>(token[index]))) {
+      ++index;
+    }
+    if (index == tokenLength) return true;
+  }
+  return false;
+}
+
+bool readWeatherResponse(WiFiClientSecure& client, int& responseCode,
+                         char* response, size_t capacity, size_t& bodyLength) {
+  char line[256];
+  const unsigned long deadline = millis() + WEATHER_HTTP_TIMEOUT_MS;
+  if (!readWeatherLine(client, line, sizeof(line), deadline) ||
+      strncmp(line, "HTTP/", 5) != 0) {
+    return false;
+  }
+
+  const char* codeStart = strchr(line, ' ');
+  if (codeStart == nullptr) return false;
+  char* codeEnd = nullptr;
+  const long parsedCode = strtol(codeStart + 1, &codeEnd, 10);
+  if (codeEnd == codeStart + 1 || parsedCode < 100 || parsedCode > 599) {
+    return false;
+  }
+  responseCode = static_cast<int>(parsedCode);
+
+  bool chunked = false;
+  long contentLength = -1;
+  for (;;) {
+    if (!readWeatherLine(client, line, sizeof(line), deadline)) return false;
+    if (line[0] == '\0') break;
+    if (weatherHeaderStartsWith(line, "Transfer-Encoding:")) {
+      chunked = weatherHeaderContains(strchr(line, ':') + 1, "chunked");
+    } else if (weatherHeaderStartsWith(line, "Content-Length:")) {
+      char* lengthEnd = nullptr;
+      const long parsedLength = strtol(strchr(line, ':') + 1, &lengthEnd, 10);
+      if (lengthEnd == strchr(line, ':') + 1 || parsedLength < 0) return false;
+      contentLength = parsedLength;
+    }
+  }
+
+  if (responseCode != 200) return false;
+  bodyLength = 0;
+  if (chunked) {
+    for (;;) {
+      if (!readWeatherLine(client, line, sizeof(line), deadline)) return false;
+      char* chunkEnd = nullptr;
+      const unsigned long chunkLength = strtoul(line, &chunkEnd, 16);
+      if (chunkEnd == line || (chunkEnd != nullptr && *chunkEnd != '\0' &&
+                               *chunkEnd != ';')) {
+        return false;
+      }
+      if (chunkLength == 0) break;
+      if (chunkLength > capacity - bodyLength - 1) return false;
+      if (!readWeatherBytes(
+              client, reinterpret_cast<uint8_t*>(response + bodyLength),
+              chunkLength, deadline)) {
+        return false;
+      }
+      bodyLength += chunkLength;
+      response[bodyLength] = '\0';
+      uint8_t trailing[2];
+      if (!readWeatherBytes(client, trailing, sizeof(trailing), deadline) ||
+          trailing[0] != '\r' || trailing[1] != '\n') {
+        return false;
+      }
+    }
+  } else if (contentLength >= 0) {
+    if (static_cast<unsigned long>(contentLength) > capacity - 1) return false;
+    bodyLength = static_cast<size_t>(contentLength);
+    if (!readWeatherBytes(client, reinterpret_cast<uint8_t*>(response),
+                          bodyLength, deadline)) {
+      return false;
+    }
+    response[bodyLength] = '\0';
+  } else {
+    while (weatherDeadlineActive(deadline)) {
+      const int available = client.available();
+      if (available > 0) {
+        if (bodyLength >= capacity - 1) return false;
+        const size_t amount =
+            static_cast<size_t>(available) < capacity - bodyLength - 1
+                ? static_cast<size_t>(available)
+                : capacity - bodyLength - 1;
+        const int count = client.read(
+            reinterpret_cast<uint8_t*>(response + bodyLength), amount);
+        if (count < 0) return false;
+        if (count > 0) {
+          bodyLength += static_cast<size_t>(count);
+          response[bodyLength] = '\0';
+        }
+      } else if (!client.connected()) {
+        break;
+      } else {
+        delay(1);
+      }
+    }
+  }
+  return bodyLength > 0;
+}
+
 bool fetchWeather(double latitude, double longitude,
                   TftDisplay::WeatherData& reading, int& responseCode) {
-  char url[640];
-  const int urlLength = snprintf(
-      url, sizeof(url),
-      "https://api.open-meteo.com/v1/forecast?latitude=%.6f&longitude=%.6f"
+  char path[640];
+  const int pathLength = snprintf(
+      path, sizeof(path),
+      "/v1/forecast?latitude=%.6f&longitude=%.6f"
       "&current=temperature_2m,apparent_temperature,relative_humidity_2m,"
       "precipitation,weather_code,pressure_msl,wind_speed_10m,"
       "wind_direction_10m,wind_gusts_10m,uv_index"
@@ -527,14 +695,14 @@ bool fetchWeather(double latitude, double longitude,
       "precipitation_probability_max,sunrise,sunset"
       "&forecast_days=7&timezone=auto",
       latitude, longitude);
-  if (urlLength <= 0 || static_cast<size_t>(urlLength) >= sizeof(url)) {
+  if (pathLength <= 0 || static_cast<size_t>(pathLength) >= sizeof(path)) {
     responseCode = -1;
     return false;
   }
 
-  HttpsRequestLock::Guard httpsLock;
+  HttpsRequestLock::Guard httpsLock(pdMS_TO_TICKS(5000));
   if (!httpsLock.locked()) {
-    Serial.println(F("[Weather] Could not acquire request lock."));
+    Serial.println(F("[Weather] HTTPS request lock timed out."));
     responseCode = -1;
     return false;
   }
@@ -552,28 +720,74 @@ bool fetchWeather(double latitude, double longitude,
 
   WiFiClientSecure client;
   client.setCACertBundle(rootca_crt_bundle_start);
-  client.setTimeout(10000);
-  HTTPClient http;
-  http.setConnectTimeout(10000);
-  http.setTimeout(10000);
-  if (!http.begin(client, url)) {
-    Serial.println(F("[Weather] Could not initialize HTTPS request."));
+  client.setTimeout(WEATHER_HTTP_TIMEOUT_MS / 1000);
+  client.setHandshakeTimeout(WEATHER_HTTP_TIMEOUT_MS / 1000);
+  Serial.println(F("[Weather] Starting direct HTTPS request (8 s timeout)."));
+  if (!client.connect("api.open-meteo.com", 443, WEATHER_HTTP_TIMEOUT_MS)) {
+    char tlsError[128] = {};
+    const int tlsCode = client.lastError(tlsError, sizeof(tlsError));
+    Serial.printf(
+        "[Weather] HTTPS connect failed (TLS %d: %s, free=%u B, maxBlock=%u B).\n",
+        tlsCode, tlsError[0] != '\0' ? tlsError : "no TLS detail",
+        static_cast<unsigned>(ESP.getFreeHeap()),
+        static_cast<unsigned>(
+            heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
+    client.stop();
     responseCode = -1;
     return false;
   }
 
-  responseCode = http.GET();
-  if (responseCode != HTTP_CODE_OK) {
-    Serial.printf("[Weather] HTTPS request failed: %s (HTTP %d)\n",
-                  http.errorToString(responseCode).c_str(), responseCode);
-    http.end();
+  char request[896];
+  const int requestLength = snprintf(
+      request, sizeof(request),
+      "GET %s HTTP/1.1\r\n"
+      "Host: api.open-meteo.com\r\n"
+      "User-Agent: SmartFall/1.0\r\n"
+      "Accept: application/json\r\n"
+      "Accept-Encoding: identity\r\n"
+      "Connection: close\r\n\r\n",
+      path);
+  if (requestLength <= 0 ||
+      static_cast<size_t>(requestLength) >= sizeof(request) ||
+      client.write(reinterpret_cast<const uint8_t*>(request),
+                   static_cast<size_t>(requestLength)) !=
+          static_cast<size_t>(requestLength)) {
+    Serial.println(F("[Weather] HTTPS request write failed."));
+    client.stop();
+    responseCode = -1;
     return false;
   }
-  const String response = http.getString();
-  http.end();
-  if (!parseWeatherResponse(response, reading)) {
+
+  char* response = static_cast<char*>(
+      heap_caps_malloc(WEATHER_MAX_RESPONSE_BYTES + 1, MALLOC_CAP_8BIT));
+  if (response == nullptr) {
+    Serial.printf(
+        "[Weather] Could not allocate %u B response buffer (free=%u B, maxBlock=%u B).\n",
+        static_cast<unsigned>(WEATHER_MAX_RESPONSE_BYTES + 1),
+        static_cast<unsigned>(ESP.getFreeHeap()),
+        static_cast<unsigned>(
+            heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
+    client.stop();
+    responseCode = -1;
+    return false;
+  }
+  size_t responseLength = 0;
+  const bool received = readWeatherResponse(
+      client, responseCode, response, WEATHER_MAX_RESPONSE_BYTES + 1,
+      responseLength);
+  client.stop();
+  if (!received) {
+    Serial.printf("[Weather] HTTPS response read failed (HTTP %d, bytes=%u).\n",
+                  responseCode, static_cast<unsigned>(responseLength));
+    heap_caps_free(response);
+    responseCode = -1;
+    return false;
+  }
+  const bool parsed = parseWeatherResponse(response, reading);
+  heap_caps_free(response);
+  if (!parsed) {
     Serial.printf("[Weather] Invalid API response (len=%u)\n",
-                  static_cast<unsigned>(response.length()));
+                  static_cast<unsigned>(responseLength));
     return false;
   }
   return true;
@@ -663,15 +877,30 @@ void weatherFetchTask(void*) {
 
 
 bool weatherTaskStarted = false;
+unsigned long weatherTaskNextStartAt = 0;
 void startWeatherTask() {
   if (weatherTaskStarted) return;
+  const unsigned long now = millis();
+  if (weatherTaskNextStartAt != 0 &&
+      static_cast<int32_t>(now - weatherTaskNextStartAt) < 0) {
+    return;
+  }
   // Keep the worker stack lean so TLS can allocate its record buffers.
   const BaseType_t taskCreated = xTaskCreatePinnedToCore(
       weatherFetchTask, "Weather", 5120, nullptr, 1, nullptr, 0);
   if (taskCreated == pdPASS) {
     weatherTaskStarted = true;
+    weatherTaskNextStartAt = 0;
+    weatherFetchFailed.store(false);
   } else {
-    Serial.println(F("[Weather] Background task creation failed."));
+    weatherTaskNextStartAt = now + WEATHER_TASK_RETRY_INTERVAL_MS;
+    weatherFetchFailed.store(true);
+    Serial.printf(
+        "[Weather] Background task creation failed: free=%u B, maxBlock=%u B; retry in %u ms.\n",
+        static_cast<unsigned>(ESP.getFreeHeap()),
+        static_cast<unsigned>(
+            heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)),
+        static_cast<unsigned>(WEATHER_TASK_RETRY_INTERVAL_MS));
   }
 }
 

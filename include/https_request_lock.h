@@ -9,9 +9,9 @@ extern SemaphoreHandle_t mutex;
 
 class Guard {
  public:
-  Guard()
+  explicit Guard(TickType_t timeout = portMAX_DELAY)
       : locked_(mutex != nullptr &&
-                xSemaphoreTake(mutex, portMAX_DELAY) == pdTRUE) {}
+                xSemaphoreTake(mutex, timeout) == pdTRUE) {}
 
   ~Guard() {
     if (locked_) xSemaphoreGive(mutex);

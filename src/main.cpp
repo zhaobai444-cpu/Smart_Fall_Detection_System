@@ -27,8 +27,9 @@
 #include <esp_bt.h>
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
-
 SET_LOOP_TASK_STACK_SIZE(12288);
+
+
 
 
 
@@ -61,10 +62,10 @@ static constexpr uint16_t AIO_PORT = 1883;
 static constexpr unsigned long AIO_PUBLISH_INTERVAL_MS = 15000;
 static constexpr unsigned long AIO_RETRY_INTERVAL_MS = 5000;
 static constexpr unsigned long WEATHER_REFRESH_INTERVAL_MS = 600000;
-static constexpr unsigned long WEATHER_RETRY_INTERVAL_MS = 60000;
+static constexpr unsigned long WEATHER_RETRY_INTERVAL_MS = 15000;
 static constexpr unsigned long WIFI_STARTUP_HOME_DELAY_MS = 3000;
 static constexpr uint8_t BLE_LOG_CHUNK_SIZE = 20;
-static constexpr uint8_t BLE_LOG_QUEUE_DEPTH = 32;
+static constexpr uint8_t BLE_LOG_QUEUE_DEPTH = 8;
 using OledScene = TftDisplay::DisplayScene;
 using TftDisplay::DISPLAY_FRAME_INTERVAL_MS;
 using TftDisplay::DISPLAY_TRANSIENT_SCENE_MS;
@@ -543,7 +544,7 @@ bool fetchWeather(double latitude, double longitude,
   char url[640];
   const int urlLength = snprintf(
       url, sizeof(url),
-      "https://api.open-meteo.com/v1/forecast?latitude=%.6f&longitude=%.6f"
+      "http://open-meteo.com"
       "&current=temperature_2m,apparent_temperature,relative_humidity_2m,"
       "precipitation,weather_code,pressure_msl,wind_speed_10m,"
       "wind_direction_10m,wind_gusts_10m,uv_index"
@@ -558,16 +559,14 @@ bool fetchWeather(double latitude, double longitude,
     return false;
   }
 
-  WiFiClientSecure weatherClient;
-  weatherClient.setCACert(WEATHER_ROOT_CA);
   HTTPClient http;
-  http.setTimeout(5000);
+  http.setTimeout(8000);
   HttpsRequestLock::Guard httpsLock;
   if (!httpsLock.locked()) {
     responseCode = -1;
     return false;
   }
-  if (!http.begin(weatherClient, url)) {
+  if (!http.begin(url)) {
     responseCode = -1;
     return false;
   }
@@ -629,11 +628,15 @@ void weatherFetchTask(void*) {
       continue;
     }
 
-    lastAttempt = millis();
+        lastAttempt = millis();
     hasLocation = true;
     lastLatitude = location.latitude;
     lastLongitude = location.longitude;
 
+    Serial.printf("[Weather] Fetching lat=%.4f, lon=%.4f, maxBlock=%u B\n",
+                  location.latitude, location.longitude,
+                  static_cast<unsigned>(
+                      heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
     TftDisplay::WeatherData reading;
     int responseCode = -1;
     lastFetchSucceeded = fetchWeather(location.latitude, location.longitude,
@@ -643,20 +646,21 @@ void weatherFetchTask(void*) {
       Serial.printf("[Weather] Updated: %.1f C, code %d\n",
                     reading.temperatureC, reading.weatherCode);
       failureReported = false;
-    } else if (!failureReported) {
+    } else {
       Serial.printf(
-          "[Weather] Request failed (HTTP %d or invalid response); retrying.\n",
+          "[Weather] Failed (HTTP %d or invalid response); retrying.\n",
           responseCode);
       failureReported = true;
     }
   }
 }
 
+
 bool weatherTaskStarted = false;
 void startWeatherTask() {
   if (weatherTaskStarted) return;
   const BaseType_t taskCreated = xTaskCreatePinnedToCore(
-      weatherFetchTask, "Weather", 12288, nullptr, 1, nullptr, 0);
+      weatherFetchTask, "Weather", 8192, nullptr, 1, nullptr, 0);
   if (taskCreated == pdPASS) {
     weatherTaskStarted = true;
   } else {
@@ -807,11 +811,8 @@ extern TaskHandle_t sensorTaskHandle;
 void startBleServer() {
   if (bleStarted) return;
 
-  reportMemorySnapshot("before BLE initialization");
-  if (sensorTaskHandle != nullptr) vTaskSuspend(sensorTaskHandle); // 暫停感測器避開電流尖峰
-  BLEDevice::init(BLE_DEVICE_NAME);
-  esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_DEFAULT, ESP_PWR_LVL_N0); // 降低藍牙發射功率防低電壓當機
-  BLEDevice::setMTU(64);
+  reportMemorySnapshot("before BLE service start");
+  if (sensorTaskHandle != nullptr) vTaskSuspend(sensorTaskHandle);
   bleServer = BLEDevice::createServer();
   bleServer->setCallbacks(new FallBleServerCallbacks());
   BLEService* service = bleServer->createService(BLE_SERVICE_UUID);
@@ -1091,7 +1092,7 @@ TftDisplay::draw(oledScene, oledSceneStartedAt, gpsSearchStartedAt,
 currentOledFrameState(), force);
 }
 bool hardwareGpsFix() {
-return gps.location.isValid() && gps.location.age() < 5000;
+return gps.location.isValid() && gps.location.age() < 30000;
 }
 bool currentGpsFix() {
 return hardwareGpsFix();
@@ -1194,7 +1195,7 @@ void startWifi(bool restartInterface = false) {
   WiFi.setTxPower(WIFI_POWER_8_5dBm);  // 進一步降低射頻啟動瞬間電流峰值，手機熱點在旁邊訊號依然穩定
   WiFi.setHostname("ESP32_Fall_Monitor");
   WiFi.persistent(false);
-  WiFi.setSleep(false);
+  WiFi.setSleep(true);
   WiFi.setAutoReconnect(true);
   Serial.printf("開始 Wi-Fi 連線前記憶體：free=%u B, min=%u B\n",
                 static_cast<unsigned>(ESP.getFreeHeap()),
@@ -2592,9 +2593,12 @@ Serial.println(F("GPS 序列埠已啟動。"));
 mqttClient.setServer(AIO_HOST, AIO_PORT);
 mqttClient.setServer(AIO_HOST, AIO_PORT);
 mqttClient.setCallback(onMqttMessage);
-esp_bt_controller_mem_release(ESP_BT_MODE_BTDM);
+esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
+BLEDevice::init(BLE_DEVICE_NAME);
+esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_DEFAULT, ESP_PWR_LVL_N0);
+BLEDevice::setMTU(64);
 const BaseType_t taskCreated = xTaskCreatePinnedToCore(
-    mpuSensorTask, "Sensor", 4096, nullptr, 3, &sensorTaskHandle, 1);
+    mpuSensorTask, "Sensor", 2560, nullptr, 3, &sensorTaskHandle, 1);
 sensorTaskStarted = taskCreated == pdPASS;
 if (sensorTaskStarted) {
   Serial.println(F("MPU6050 感測背景工作已啟動，取樣週期 20 ms。"));
@@ -2603,7 +2607,7 @@ if (sensorTaskStarted) {
 }
 wifiTestButtonQueue = xQueueCreate(8, sizeof(WifiTestButtonAction));
 if (wifiTestButtonQueue != nullptr) {
-  xTaskCreatePinnedToCore(wifiTestButtonTask, "BtnTask", 4096, nullptr, 2,
+  xTaskCreatePinnedToCore(wifiTestButtonTask, "BtnTask", 2560, nullptr, 2,
                           nullptr, 1);
 }
 wifiTestLanguageSelection = static_cast<uint8_t>(TftDisplay::currentLanguage());
@@ -2746,7 +2750,7 @@ if (wifiStartupStarted.load()) {
   reportWifiStatus();
   if (WiFi.status() == WL_CONNECTED && !mapIsDownloading) {
     if (timeWasSynchronized || !timeSyncFailed ||
-        millis() - lastTimeSyncFailure >= 15000) {
+        millis() - lastTimeSyncFailure >= 5000) {
       if (synchronizeClock()) {
         if (timeSyncedAt == 0) {
           timeSyncedAt = millis();
@@ -2761,13 +2765,19 @@ if (wifiStartupStarted.load()) {
           setOledScene(OledScene::Home);
         }
                 // 進手錶主頁 2 秒後，背景穩定上傳 Adafruit IO 網站雲端資料
-        if (millis() - timeSyncedAt >= 2000) {
-          publishDeviceData();
-        }
-        // 等 GPS 與開機動畫全部跑完、穩定進入主頁且校時完成後 5 秒，再安全啟動藍牙
-        if (!bleStarted && millis() - timeSyncedAt >= 5000) {
-          startBleServer();
-        }
+        // 進手錶主頁 2 秒後，背景穩定上傳 Adafruit IO 網站雲端資料
+if (millis() - timeSyncedAt >= 2000) {
+  publishDeviceData();
+}
+// 等 Wi-Fi 連線與網路校時完成後 3 秒，射頻穩定了再安全啟動 BLE 藍牙
+if (!bleStarted && millis() - timeSyncedAt >= 5000) {
+  startBleServer();
+}
+
+        //等 GPS 與開機動畫全部跑完、穩定進入主頁且校時完成後 5 秒，再安全啟動藍牙
+        //if (!bleStarted && millis() - timeSyncedAt >= 8000) {
+        //startBleServer();
+        
 
       }
     }

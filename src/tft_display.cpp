@@ -1716,29 +1716,26 @@ void drawMapView(const TftDisplay::FrameState &state, bool fullClear) {
 void drawFallAlarm(const TftDisplay::FrameState &state) {
   bool blink = ((millis() / 300) % 2) == 0;
   tftPtr->fillScreen(blink ? ST77XX_RED : COLOR_BG);
-  uint16_t fg = blink ? ST77XX_WHITE : ST77XX_RED;
-  uint16_t bg = blink ? ST77XX_RED : COLOR_BG;
+  uint16_t fg = blink ? COLOR_WARN : ST77XX_RED;
 
-  drawCenteredTextOnBackground(
-      TftDisplay::text(activeLanguage, TftDisplay::TextId::Fall), 22, 2, fg,
-      bg);
-  drawCenteredTextOnBackground(
-      TftDisplay::text(activeLanguage, TftDisplay::TextId::Alarm), 44, 2, fg,
-      bg);
+  drawCenteredShadowText(
+      TftDisplay::text(activeLanguage, TftDisplay::TextId::Fall), 16, 2, fg);
+  drawCenteredShadowText(
+      TftDisplay::text(activeLanguage, TftDisplay::TextId::Alarm), 44, 2, fg);
 
   if (state.gpsFix) {
     char buf[28];
     snprintf(buf, sizeof(buf), "%.5f, %.5f", state.latitude, state.longitude);
-    drawCenteredTextOnBackground(buf, 82, 1, fg, bg);
+    drawCenteredShadowText(buf, 82, 1, blink ? ST77XX_WHITE : COLOR_WARN);
   } else {
-    drawCenteredTextOnBackground(
+    drawCenteredShadowText(
         TftDisplay::text(activeLanguage, TftDisplay::TextId::GpsNoFix), 82, 1,
-        fg, bg);
+        blink ? ST77XX_WHITE : COLOR_WARN);
   }
 
-  drawCenteredTextOnBackground(
-      TftDisplay::text(activeLanguage, TftDisplay::TextId::HelpNeeded), 108, 1,
-      fg, bg);
+  drawCenteredShadowText(
+      TftDisplay::text(activeLanguage, TftDisplay::TextId::HelpNeeded), 110, 2,
+      fg);
 }
 
 const char *displayTitle(TftDisplay::DisplayScene scene,

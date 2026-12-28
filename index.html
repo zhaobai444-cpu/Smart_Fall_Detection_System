@@ -1170,6 +1170,18 @@
         .help-dialog h2 { margin: 0 36px 14px 0; font-size: 20px; }
         .help-dialog p { margin: 0; color: #414956; font-size: 15px; line-height: 1.7; white-space: pre-line; }
         .help-dialog-close { float: right; border: 0; background: transparent; color: #526071; font-size: 25px; line-height: 1; cursor: pointer; }
+        .fall-alert-dialog { border: 2px solid #ff5968; background: linear-gradient(155deg, #28151f, #101827); color: #fff; box-shadow: 0 24px 90px rgba(0,0,0,.6); }
+        .fall-alert-dialog[open] { animation: none; }
+        .fall-alert-dialog::backdrop { background: rgba(8, 10, 18, .86); backdrop-filter: blur(7px); }
+        .fall-alert-dialog h2 { margin-right: 0; color: #fff; font-size: 25px; }
+        .fall-alert-dialog p { margin: 12px 0; color: #f5dfe3; }
+        .fall-alert-kicker { color: #ff9aa3 !important; font-size: 12px !important; font-weight: 800; letter-spacing: .12em; }
+        .fall-alert-location { padding: 12px; border: 1px solid rgba(255,255,255,.14); border-radius: 12px; background: rgba(255,255,255,.06); }
+        .fall-alert-action { width: 100%; min-height: 56px; margin-top: 10px; padding: 12px 16px; border: 1px solid transparent; border-radius: 14px; color: #fff; font-size: 17px; font-weight: 800; cursor: pointer; }
+        .fall-alert-clear { background: linear-gradient(135deg, #ff765f, #dc314f); box-shadow: 0 8px 22px rgba(230, 76, 91, .26); }
+        .fall-alert-connect { border-color: rgba(255,255,255,.2); background: rgba(255,255,255,.1); }
+        .fall-alert-action:disabled { opacity: .48; cursor: not-allowed; }
+        .fall-alert-note { color: #c8d2e0 !important; font-size: 12px !important; }
 
         @keyframes helpZoomIn {
             from { opacity: 0; transform: scale(0.28); filter: blur(14px); }
@@ -2070,6 +2082,23 @@
         <button class="help-dialog-close" type="button" aria-label="關閉" onclick="closeHelpDialog()">×</button>
         <h2 id="helpDialogTitle"></h2>
         <p id="helpDialogBody"></p>
+    </dialog>
+    <dialog class="help-dialog fall-alert-dialog" id="fallAlertDialog"
+        aria-labelledby="fallAlertTitle" aria-describedby="fallAlertMessage" aria-modal="true">
+        <p class="fall-alert-kicker">緊急狀況</p>
+        <h2 id="fallAlertTitle">🚨 偵測到跌倒警報</h2>
+        <p id="fallAlertMessage">請立即確認當事人狀況。警報解除前，此頁面會保持警示畫面。</p>
+        <p class="fall-alert-location" id="fallAlertLocation">正在取得裝置位置…</p>
+        <button class="fall-alert-action fall-alert-connect" id="fallAlertConnectButton"
+            type="button">連接 ESP32 藍牙</button>
+        <button class="fall-alert-action fall-alert-clear" id="fallAlertClearButton"
+            type="button" disabled>解除警報</button>
+        <p id="fallAlertCommandStatus" role="status" aria-live="polite">
+            請使用藍牙傳送解除指令；裝置回報警報已解除後，警示才會關閉。
+        </p>
+        <p class="fall-alert-note">
+            手機鎖定或瀏覽器在背景暫停時，網站不能強制喚醒螢幕、解鎖手機或自動開啟頁面。請允許系統通知；點擊通知可返回此警示。
+        </p>
     </dialog>
 
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -3675,6 +3704,29 @@ function showDashboard(profile) {
     }
 }
 
+function showEmergencyDashboard() {
+    if (!monitoredPersonData) return;
+    if (!dashboardBackgroundActive) {
+        dashboardBackgroundActive = true;
+        renderProfileSummary(monitoredPersonData);
+        document.getElementById('loginStage').style.display = 'none';
+        document.getElementById('profileStage').style.display = 'none';
+        document.getElementById('accountStage').style.display = 'none';
+        document.getElementById('mainStage').style.display = 'grid';
+        document.body.classList.add('dashboard-mode');
+        document.getElementById('mainPanel').classList.add('dashboard-mode');
+        document.getElementById('mainPanel').classList.remove('profile-mode', 'login-mode');
+        initializeAppNavigation();
+        initializeLocationMap();
+        requestAnimationFrame(renderAccelerationChart);
+    }
+    setActiveAppNavigation('statusCard');
+    document.getElementById('statusCard').scrollIntoView({
+        behavior: 'auto',
+        block: 'center'
+    });
+}
+
 function showLoginError(message) {
     playUiSound('error');
     const errorHint = document.getElementById('errorHint');
@@ -4408,13 +4460,28 @@ function requestPhoneLocation() {
 }
 
 function updateCommandButtonState() {
+    const commandAvailable =
+        Boolean(bluetoothSession && bluetoothSession.commandCharacteristic);
     document.getElementById('clearAlarmButton').disabled =
-        !bluetoothSession || !bluetoothSession.commandCharacteristic;
+        !commandAvailable;
+    document.getElementById('fallAlertClearButton').disabled =
+        !commandAvailable;
+    document.getElementById('fallAlertConnectButton').hidden =
+        Boolean(bluetoothSession);
     const cloudStatusValue = document.getElementById('wifiStatusValue');
     const connectionLabel = bluetoothSession ? '藍牙即時裝置狀態' : '等待藍牙連線';
     cloudStatusValue.textContent = connectionLabel;
     document.getElementById('wifiStatusTile').className =
         `device-status-tile ${bluetoothSession ? 'is-safe' : ''}`;
+    const dialog = document.getElementById('fallAlertDialog');
+    if (dialog.open) {
+        document.getElementById('fallAlertCommandStatus').textContent =
+            !bluetoothSession
+                ? '請先連接 ESP32 藍牙，再按「解除警報」。'
+                : commandAvailable
+                    ? '藍牙已連線；請按「解除警報」傳送指令。'
+                    : '藍牙命令通道不可用；請確認 ESP32 韌體支援解除警報命令。';
+    }
 }
 
 function getFallNotificationStatus(permission) {
@@ -4434,6 +4501,35 @@ async function requestFallNotificationPermission() {
         return Notification.requestPermission();
     }
     return Notification.permission;
+}
+
+function showFallAlertDialog(data) {
+    const dialog = document.getElementById('fallAlertDialog');
+    if (!dialog.open) showEmergencyDashboard();
+    const location = document.getElementById('fallAlertLocation');
+    const hasGps = data.gpsValid === true &&
+        isValidCoordinate(data.lat, data.lng);
+    location.textContent = hasGps
+        ? `裝置位置：${data.lat.toFixed(6)}, ${data.lng.toFixed(6)}`
+        : '目前沒有有效 GPS 定位，請立即確認當事人位置。';
+    if (dialog.open) return;
+    updateCommandButtonState();
+    document.getElementById('fallAlertCommandStatus').textContent =
+        bluetoothSession && !bluetoothSession.commandCharacteristic
+            ? '藍牙命令通道不可用；請確認 ESP32 韌體支援解除警報命令。'
+            : bluetoothSession
+                ? '請按「解除警報」傳送藍牙指令；裝置回報解除後警示才會關閉。'
+                : '請先連接 ESP32 藍牙，再按「解除警報」。';
+    dialog.showModal();
+    const initialFocus = bluetoothSession
+        ? document.getElementById('fallAlertClearButton')
+        : document.getElementById('fallAlertConnectButton');
+    if (!initialFocus.disabled && !initialFocus.hidden) initialFocus.focus();
+}
+
+function closeFallAlertDialog() {
+    const dialog = document.getElementById('fallAlertDialog');
+    if (dialog.open) dialog.close();
 }
 
 async function showFallSystemNotification(data, session) {
@@ -4519,12 +4615,18 @@ function handleBluetoothTelemetry(event) {
         const data = decodeBluetoothTelemetry(event.target.value);
         const session = bluetoothSession;
         session.lastTelemetryAt = Date.now();
+        let justFell = false;
         if (typeof data.fall === 'boolean') {
-            const justFell = data.fall && !session.lastFallActive;
+            justFell = data.fall && !session.lastFallActive;
             session.lastFallActive = data.fall;
-            if (justFell) void showFallSystemNotification(data, session);
         }
         renderDeviceStatus(data);
+        if (data.fall) {
+            if (justFell) void showFallSystemNotification(data, session);
+            showFallAlertDialog(data);
+        } else {
+            closeFallAlertDialog();
+        }
         const status = document.getElementById('bluetoothStatus');
         const connectionStatus = bluetoothSession.notificationsEnabled
             ? '藍牙已連線，裝置資料即時同步中。'
@@ -5033,11 +5135,11 @@ async function sendDeviceCommand(command) {
     if (command === 'CLEAR' && !bluetoothSession) {
         document.getElementById('miStatus').textContent =
             '解除警報只透過藍牙傳送；請先連接 ESP32 藍牙。';
-        return;
+        return false;
     }
     if (!bluetoothSession && !cloudSession) {
         document.getElementById('miStatus').textContent = '請先連接 ESP32 藍牙或 Adafruit IO 雲端。';
-        return;
+        return false;
     }
     try {
         if (bluetoothSession) {
@@ -5061,6 +5163,7 @@ async function sendDeviceCommand(command) {
                 ? '已透過雲端傳送 SOS 求救命令，等待 ESP32 回報。'
                 : '已透過雲端傳送解除警報命令，等待 ESP32 回報。';
         }
+        return true;
     } catch (error) {
         console.error('傳送裝置指令失敗。', error);
         const status = bluetoothSession
@@ -5068,6 +5171,7 @@ async function sendDeviceCommand(command) {
             : document.getElementById('cloudStatus');
         status.textContent = `解除警報指令傳送失敗：${error.message}`;
         status.style.color = '#ff8b95';
+        return false;
     }
 }
 
@@ -5228,6 +5332,25 @@ document.getElementById('clearSerialButton').addEventListener('click', () => {
     document.getElementById('serialOutput').textContent = '';
 });
 document.getElementById('clearAlarmButton').addEventListener('click', () => sendDeviceCommand('CLEAR'));
+document.getElementById('fallAlertConnectButton').addEventListener(
+    'click',
+    () => void connectBluetoothMonitor()
+);
+document.getElementById('fallAlertClearButton').addEventListener('click', async () => {
+    const button = document.getElementById('fallAlertClearButton');
+    const status = document.getElementById('fallAlertCommandStatus');
+    button.disabled = true;
+    status.textContent = '正在透過藍牙傳送解除警報指令…';
+    const sent = await sendDeviceCommand('CLEAR');
+    status.textContent = sent
+        ? '解除指令已傳送，等待 ESP32 回報。警報仍在時可再次傳送。'
+        : '解除指令未能傳送；請確認藍牙連線後重試。';
+    button.disabled =
+        !bluetoothSession || !bluetoothSession.commandCharacteristic;
+});
+document.getElementById('fallAlertDialog').addEventListener('cancel', event => {
+    event.preventDefault();
+});
 restoreAioCredentials();
 if ('serviceWorker' in navigator) {
     navigator.serviceWorker.addEventListener('message', event => {
@@ -5239,17 +5362,19 @@ if ('serviceWorker' in navigator) {
             esp32Coordinates = { lat: event.data.lat, lng: event.data.lng };
             updateLocationMap();
         }
-        if (!document.body.classList.contains('dashboard-mode') &&
-            monitoredPersonData) {
-            showDashboard(monitoredPersonData);
-        }
-        if (document.body.classList.contains('dashboard-mode')) {
-            document.getElementById('locationSection').scrollIntoView({
-                behavior: 'smooth',
-                block: 'start'
-            });
-        }
+        showFallAlertDialog({
+            fall: true,
+            gpsValid: event.data.gpsValid === true,
+            lat: event.data.lat,
+            lng: event.data.lng
+        });
     });
+}
+if (new URLSearchParams(window.location.search).get('fall-alert') === '1') {
+    const cleanUrl = new URL(window.location.href);
+    cleanUrl.searchParams.delete('fall-alert');
+    window.history.replaceState(null, '', cleanUrl);
+    showFallAlertDialog({ fall: true, gpsValid: false, lat: null, lng: null });
 }
 document.addEventListener('click', event => {
     if (!(event.target instanceof Element)) return;

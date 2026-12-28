@@ -1,4 +1,4 @@
-const CACHE_NAME = 'smart-fall-static-v5';
+const CACHE_NAME = 'smart-fall-static-v6';
 const APP_SHELL = [
   './',
   './index.html',
@@ -72,6 +72,8 @@ self.addEventListener('notificationclick', event => {
       });
       return;
     }
-    await self.clients.openWindow(appUrl);
+    const alertUrl = new URL(appUrl);
+    alertUrl.searchParams.set('fall-alert', '1');
+    await self.clients.openWindow(alertUrl.href);
   })());
 });

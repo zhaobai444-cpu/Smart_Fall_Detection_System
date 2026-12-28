@@ -1954,7 +1954,7 @@
                     <button type="button" id="connectBluetoothButton">連接 ESP32 藍牙</button>
                     <button type="button" id="disconnectBluetoothButton" disabled>中斷藍牙</button>
                 </div>
-                <p class="card-subtitle">需要 HTTPS 或 localhost，以及支援 Web Bluetooth 的瀏覽器；選取「ESP32_Fall_Monitor」裝置即可開始接收即時資料。</p>
+                <p class="card-subtitle">需要 HTTPS 或 localhost，以及支援 Web Bluetooth 的瀏覽器；選取「ESP32_Fall_Monitor」裝置即可開始接收即時資料。首次連線時可允許系統通知；若手機省電或瀏覽器暫停背景藍牙，通知可能延遲。</p>
             </div>
             <div class="mi-card" id="cloudCard">
                 <h3>☁️ Adafruit IO 遠端連線</h3>
@@ -4417,6 +4417,69 @@ function updateCommandButtonState() {
         `device-status-tile ${bluetoothSession ? 'is-safe' : ''}`;
 }
 
+function getFallNotificationStatus(permission) {
+    if (!('Notification' in window) || !('serviceWorker' in navigator)) {
+        return '此環境無法提供系統通知';
+    }
+    if (permission === 'granted') return '系統跌倒通知已啟用';
+    if (permission === 'denied') return '通知權限已拒絕';
+    return '尚未允許系統通知';
+}
+
+async function requestFallNotificationPermission() {
+    if (!('Notification' in window) || !('serviceWorker' in navigator)) {
+        return 'unsupported';
+    }
+    if (Notification.permission === 'default') {
+        return Notification.requestPermission();
+    }
+    return Notification.permission;
+}
+
+async function showFallSystemNotification(data, session) {
+    if (session.notificationPermission !== 'granted' ||
+        !('serviceWorker' in navigator) ||
+        Notification.permission !== 'granted') {
+        return;
+    }
+
+    const hasGps = data.gpsValid === true &&
+        isValidCoordinate(data.lat, data.lng);
+    const body = hasGps
+        ? `偵測到跌倒！GPS 座標：${data.lat.toFixed(6)}, ${data.lng.toFixed(6)}`
+        : '偵測到跌倒！目前沒有有效 GPS 定位，請立即確認狀況。';
+    try {
+        const registration = await navigator.serviceWorker.getRegistration();
+        if (!registration) {
+            throw new Error('Service Worker 尚未註冊，請確認網站使用 HTTPS。');
+        }
+        if (!registration.active) {
+            await navigator.serviceWorker.ready;
+        }
+        await registration.showNotification('⚠️ 緊急跌倒警報！', {
+            body,
+            icon: './icons/app-icon.svg',
+            badge: './icons/app-icon.svg',
+            tag: 'smart-fall-detection-alert',
+            renotify: true,
+            requireInteraction: true,
+            vibrate: [700, 250, 700, 250, 700],
+            timestamp: Date.now(),
+            data: {
+                url: new URL('./', window.location.href).href,
+                gpsValid: hasGps,
+                lat: hasGps ? data.lat : null,
+                lng: hasGps ? data.lng : null
+            }
+        });
+    } catch (error) {
+        console.error('顯示跌倒系統通知失敗。', error);
+        const status = document.getElementById('bluetoothStatus');
+        status.textContent = `藍牙已連線，但系統通知失敗：${error.message}`;
+        status.style.color = '#ffd27a';
+    }
+}
+
 function decodeBluetoothTelemetry(value) {
     if (value.byteLength !== 39) {
         throw new Error(`裝置資料長度錯誤：預期 39 bytes，收到 ${value.byteLength} bytes。`);
@@ -4454,12 +4517,20 @@ function handleBluetoothTelemetry(event) {
     if (!bluetoothSession) return;
     try {
         const data = decodeBluetoothTelemetry(event.target.value);
-        bluetoothSession.lastTelemetryAt = Date.now();
+        const session = bluetoothSession;
+        session.lastTelemetryAt = Date.now();
+        if (typeof data.fall === 'boolean') {
+            const justFell = data.fall && !session.lastFallActive;
+            session.lastFallActive = data.fall;
+            if (justFell) void showFallSystemNotification(data, session);
+        }
         renderDeviceStatus(data);
         const status = document.getElementById('bluetoothStatus');
-        status.textContent = bluetoothSession.notificationsEnabled
+        const connectionStatus = bluetoothSession.notificationsEnabled
             ? '藍牙已連線，裝置資料即時同步中。'
             : '藍牙已連線，正透過藍牙讀取裝置資料。';
+        status.textContent =
+            `${connectionStatus} ${getFallNotificationStatus(session.notificationPermission)}。`;
         status.style.color = '#73dfb0';
     } catch (error) {
         console.error('解析 ESP32 藍牙資料失敗。', error);
@@ -4539,8 +4610,22 @@ async function connectBluetoothMonitor() {
 
     const connectButton = document.getElementById('connectBluetoothButton');
     connectButton.disabled = true;
-    status.textContent = '正在搜尋附近的 ESP32 藍牙裝置...';
+    status.textContent = '正在準備藍牙連線與跌倒通知...';
     status.style.color = '#adbad0';
+    let notificationPermission = 'unsupported';
+    try {
+        notificationPermission = await requestFallNotificationPermission();
+    } catch (error) {
+        console.warn('請求跌倒通知權限失敗，仍會繼續藍牙連線。', error);
+    }
+    if (navigator.userActivation && !navigator.userActivation.isActive) {
+        status.textContent =
+            '通知權限已處理。請再按一次「連接 ESP32 藍牙」以選擇裝置。';
+        status.style.color = '#ffd27a';
+        connectButton.disabled = false;
+        return;
+    }
+    status.textContent = '正在搜尋附近的 ESP32 藍牙裝置...';
     let device = null;
     try {
         device = await navigator.bluetooth.requestDevice({
@@ -4572,7 +4657,9 @@ async function connectBluetoothMonitor() {
             lastReadErrorAt: 0,
             telemetryReadPending: false,
             telemetryPollingTimer: null,
-            notificationsEnabled: false
+            notificationsEnabled: false,
+            notificationPermission,
+            lastFallActive: false
         };
         setBluetoothTelemetryWaiting();
         dataCharacteristic.addEventListener(
@@ -5142,6 +5229,28 @@ document.getElementById('clearSerialButton').addEventListener('click', () => {
 });
 document.getElementById('clearAlarmButton').addEventListener('click', () => sendDeviceCommand('CLEAR'));
 restoreAioCredentials();
+if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', event => {
+        if (!event.data || event.data.type !== 'fall-alert-notification-click') {
+            return;
+        }
+        if (event.data.gpsValid === true &&
+            isValidCoordinate(event.data.lat, event.data.lng)) {
+            esp32Coordinates = { lat: event.data.lat, lng: event.data.lng };
+            updateLocationMap();
+        }
+        if (!document.body.classList.contains('dashboard-mode') &&
+            monitoredPersonData) {
+            showDashboard(monitoredPersonData);
+        }
+        if (document.body.classList.contains('dashboard-mode')) {
+            document.getElementById('locationSection').scrollIntoView({
+                behavior: 'smooth',
+                block: 'start'
+            });
+        }
+    });
+}
 document.addEventListener('click', event => {
     if (!(event.target instanceof Element)) return;
     const control = event.target.closest('button, a, input, select, textarea, summary, [role="button"]');

@@ -1441,6 +1441,7 @@ void drawWeatherScreen(const TftDisplay::FrameState &state, bool fullClear) {
   static uint32_t lastWeatherRevision = UINT32_MAX;
   static bool lastWifiConnected = false;
   static bool lastGpsFix = false;
+  static bool lastWeatherFetchFailed = false;
   static unsigned long lastIconFrameAt = 0;
   const bool animateIcon =
       state.weather.available &&
@@ -1450,7 +1451,8 @@ void drawWeatherScreen(const TftDisplay::FrameState &state, bool fullClear) {
       state.weatherPage != lastPage ||
       state.weather.revision != lastWeatherRevision ||
       state.wifiConnected != lastWifiConnected ||
-      state.gpsFix != lastGpsFix;
+      state.gpsFix != lastGpsFix ||
+      state.weatherFetchFailed != lastWeatherFetchFailed;
   if (!fullClear && !changed) {
     if (animateIcon) {
       tftPtr->fillRect(83, 33, 39, 43, 0x0864);
@@ -1464,6 +1466,7 @@ void drawWeatherScreen(const TftDisplay::FrameState &state, bool fullClear) {
   lastWeatherRevision = state.weather.revision;
   lastWifiConnected = state.wifiConnected;
   lastGpsFix = state.gpsFix;
+  lastWeatherFetchFailed = state.weatherFetchFailed;
   if (state.weather.available &&
       state.weatherPage == TftDisplay::WeatherPage::Current) {
     lastIconFrameAt = millis();
@@ -1492,7 +1495,9 @@ void drawWeatherScreen(const TftDisplay::FrameState &state, bool fullClear) {
             activeLanguage,
             !state.gpsFix ? TftDisplay::TextId::WaitGps
                           : !state.wifiConnected ? TftDisplay::TextId::WaitWifi
-                                                 : TftDisplay::TextId::LoadingWeather),
+                          : state.weatherFetchFailed
+                              ? TftDisplay::TextId::WeatherError
+                              : TftDisplay::TextId::LoadingWeather),
                      73, 1, COLOR_WARN);
   } else if (state.weatherPage == TftDisplay::WeatherPage::Current) {
     drawCenteredText(weatherConditionLabel(state.weather.weatherCode), 33, 1,

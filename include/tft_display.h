@@ -108,6 +108,7 @@ struct FrameState {
   bool alarmEditInvalid = false;
   bool alarmDialogClosing = false;
   bool gpsFix = false;
+  bool weatherFetchFailed = false;
   uint32_t gpsAgeMs = 0;
   double latitude = 0.0;
   double longitude = 0.0;

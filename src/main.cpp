@@ -195,6 +195,7 @@ std::atomic<bool> pendingSosCommand(false);
 std::atomic<bool> pendingClearCommand(false);
 std::atomic<bool> pendingSensorFallNotice(false);
 std::atomic<bool> pendingWeatherRefresh(false);
+std::atomic<bool> weatherFetchFailed(false);
 unsigned long lastWifiStatusReport = 0;
 unsigned long lastBleAdvertisingAttempt = 0;
 unsigned long lastMqttAttempt = 0;
@@ -544,7 +545,7 @@ bool fetchWeather(double latitude, double longitude,
   char url[640];
   const int urlLength = snprintf(
       url, sizeof(url),
-      "http://open-meteo.com"
+      "https://api.open-meteo.com/v1/forecast?latitude=%.6f&longitude=%.6f"
       "&current=temperature_2m,apparent_temperature,relative_humidity_2m,"
       "precipitation,weather_code,pressure_msl,wind_speed_10m,"
       "wind_direction_10m,wind_gusts_10m,uv_index"
@@ -559,40 +560,54 @@ bool fetchWeather(double latitude, double longitude,
     return false;
   }
 
-  HTTPClient http;
-  http.setTimeout(8000);
   HttpsRequestLock::Guard httpsLock;
   if (!httpsLock.locked()) {
+    Serial.println(F("[Weather] Could not acquire request lock."));
     responseCode = -1;
     return false;
   }
-  if (!http.begin(url)) {
+
+  WiFiClientSecure client;
+  client.setCACert(WEATHER_ROOT_CA);
+  client.setTimeout(10000);
+  HTTPClient http;
+  http.setConnectTimeout(10000);
+  http.setTimeout(10000);
+  if (!http.begin(client, url)) {
+    Serial.println(F("[Weather] Could not initialize HTTPS request."));
     responseCode = -1;
     return false;
   }
 
   responseCode = http.GET();
-  bool success = false;
-  if (responseCode == HTTP_CODE_OK) {
-    const String response = http.getString();
-    success = parseWeatherResponse(response, reading);
+  if (responseCode != HTTP_CODE_OK) {
+    Serial.printf("[Weather] HTTPS request failed: %s (HTTP %d)\n",
+                  http.errorToString(responseCode).c_str(), responseCode);
+    http.end();
+    return false;
   }
+  const String response = http.getString();
   http.end();
-  return success;
+  if (!parseWeatherResponse(response, reading)) {
+    Serial.printf("[Weather] Invalid API response (len=%u)\n",
+                  static_cast<unsigned>(response.length()));
+    return false;
+  }
+  return true;
 }
 
-bool allowWeatherFetch = false;
+
+std::atomic<bool> allowWeatherFetch(false);
 
 void weatherFetchTask(void*) {
   bool hasLocation = false;
   bool lastFetchSucceeded = false;
-  bool failureReported = false;
   unsigned long lastAttempt = 0;
   double lastLatitude = 0.0;
   double lastLongitude = 0.0;
 
   for (;;) {
-    if (WiFi.status() != WL_CONNECTED || !allowWeatherFetch) {
+    if (WiFi.status() != WL_CONNECTED || !allowWeatherFetch.load()) {
       vTaskDelay(pdMS_TO_TICKS(500));
       continue;
     }
@@ -628,7 +643,6 @@ void weatherFetchTask(void*) {
       continue;
     }
 
-        lastAttempt = millis();
     hasLocation = true;
     lastLatitude = location.latitude;
     lastLongitude = location.longitude;
@@ -639,18 +653,19 @@ void weatherFetchTask(void*) {
                       heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
     TftDisplay::WeatherData reading;
     int responseCode = -1;
+    weatherFetchFailed.store(false);
     lastFetchSucceeded = fetchWeather(location.latitude, location.longitude,
                                       reading, responseCode);
+    lastAttempt = millis();
     if (lastFetchSucceeded) {
       setWeatherReading(reading);
       Serial.printf("[Weather] Updated: %.1f C, code %d\n",
                     reading.temperatureC, reading.weatherCode);
-      failureReported = false;
     } else {
+      weatherFetchFailed.store(true);
       Serial.printf(
           "[Weather] Failed (HTTP %d or invalid response); retrying.\n",
           responseCode);
-      failureReported = true;
     }
   }
 }
@@ -1076,6 +1091,7 @@ state.latitude = location.latitude;
 state.longitude = location.longitude;
 const TftDisplay::WeatherData weather = getWeatherReading();
 state.weather = weather;
+state.weatherFetchFailed = weatherFetchFailed.load();
 state.mapMagnification = mapMagnification;
 state.commandText = oledCommand;
 return state;
@@ -2522,6 +2538,7 @@ void loop() {
       state.languageConfirmSelection = wifiTestLanguageConfirmSelection;
       state.weatherPage = wifiTestWeatherPage;
       state.weather = getWeatherReading();
+      state.weatherFetchFailed = weatherFetchFailed.load();
       TftDisplay::DisplayScene scene = TftDisplay::DisplayScene::Home;
       if (wifiTestView == WifiTestView::Menu) {
         scene = TftDisplay::DisplayScene::FunctionMenu;
@@ -2787,8 +2804,8 @@ if (wifiTestHomeReady) {
     processWifiTestButton();
   }
 
-  allowWeatherFetch = (wifiTestView == WifiTestView::Weather);
-  if (allowWeatherFetch && !weatherTaskStarted) {
+  allowWeatherFetch.store(wifiTestView == WifiTestView::Weather);
+  if (allowWeatherFetch.load() && !weatherTaskStarted) {
     startWeatherTask();
   }
 

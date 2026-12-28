@@ -1958,8 +1958,8 @@
             </div>
             <div class="mi-card" id="cloudCard">
                 <h3>☁️ Adafruit IO 遠端連線</h3>
-                <p id="cloudStatus" role="status">雲端持續同步 GPS、警報與遠端資料；藍牙連線時 MPU6050 感測值與折線圖改用藍牙即時更新。</p>
-                <p class="cloud-security-note">建立 fall-latitude、fall-longitude、fall-gps-valid、fall-alarm、fall-command 與 fall-accel-x-g、fall-accel-y-g、fall-accel-z-g feeds，可透過雲端同步 GPS、警報與三軸加速度。藍牙連線期間，三軸加速度、折線圖、角速度、溫度與解除警報命令優先使用藍牙；雲端仍會繼續同步其他資料。下方輸入 AIO 帳號／金鑰後按「連線雲端」。</p>
+                <p id="cloudStatus" role="status">雲端可保留遠端 SOS 等功能；裝置狀態、MPU6050 感測資料、折線圖與解除警報只透過藍牙更新或控制。</p>
+                <p class="cloud-security-note">Adafruit IO 連線保留雲端功能；本頁的裝置狀態、三軸加速度、折線圖、角速度、溫度與解除警報按鈕不讀取或使用雲端資料／命令，只使用 ESP32 藍牙。下方輸入 AIO 帳號／金鑰後按「連線雲端」。</p>
                 <form id="cloudCredentialForm" class="cloud-credentials" autocomplete="off">
                     <label for="aioUsername">Adafruit IO 帳號</label>
                     <input id="aioUsername" name="username" type="text" autocomplete="off" spellcheck="false" required>
@@ -3908,7 +3908,6 @@ let locationMapHasCentered = false;
 let locationMapHasFitLocations = false;
 let streetViewPickMode = false;
 let cloudSession = null;
-let cloudPollTimer = null;
 let aioAutoConnectStarted = false;
 let bluetoothSession = null;
 let serialPort = null;
@@ -3918,13 +3917,6 @@ let serialDisconnectRequested = false;
 let pendingMapStatusText = '';
 
 const AIO_FEEDS = {
-    latitude: 'fall-latitude',
-    longitude: 'fall-longitude',
-    gpsValid: 'fall-gps-valid',
-    alarm: 'fall-alarm',
-    accelX: 'fall-accel-x-g',
-    accelY: 'fall-accel-y-g',
-    accelZ: 'fall-accel-z-g',
     command: 'fall-command'
 };
 const BLE_UUIDS = {
@@ -4074,6 +4066,7 @@ function renderAccelerationChart() {
 }
 
 function updateAccelerationReadings(data) {
+    if (data.source !== 'bluetooth') return;
     const axes = [data.accelX, data.accelY, data.accelZ];
     const axisIds = ['accelXValue', 'accelYValue', 'accelZValue'];
     axes.forEach((value, index) => {
@@ -4124,6 +4117,7 @@ function updateAccelerationReadings(data) {
 }
 
 function updateGyroscopeReadings(data) {
+    if (data.source !== 'bluetooth') return;
     const axes = [data.gyroX, data.gyroY, data.gyroZ];
     const axisIds = ['gyroXValue', 'gyroYValue', 'gyroZValue'];
     axes.forEach((value, index) => {
@@ -4415,14 +4409,12 @@ function requestPhoneLocation() {
 
 function updateCommandButtonState() {
     document.getElementById('clearAlarmButton').disabled =
-        !cloudSession && !bluetoothSession;
+        !bluetoothSession;
     const cloudStatusValue = document.getElementById('wifiStatusValue');
-    const connectionLabel = bluetoothSession
-        ? cloudSession ? 'BLE 感測＋雲端同步' : '藍牙即時感測'
-        : cloudSession ? 'Adafruit IO 雲端' : '尚未連線';
+    const connectionLabel = bluetoothSession ? '藍牙即時裝置狀態' : '等待藍牙連線';
     cloudStatusValue.textContent = connectionLabel;
     document.getElementById('wifiStatusTile').className =
-        `device-status-tile ${bluetoothSession || cloudSession ? 'is-safe' : ''}`;
+        `device-status-tile ${bluetoothSession ? 'is-safe' : ''}`;
 }
 
 function decodeBluetoothTelemetry(value) {
@@ -4485,7 +4477,7 @@ function handleBluetoothDisconnect(event) {
     if (!bluetoothSession || bluetoothSession.device !== event.target) return;
     const session = bluetoothSession;
     bluetoothSession = null;
-    if (cloudSession) void refreshCloudStatus();
+    clearBluetoothTelemetry();
     const pendingLog = session.logDecoder.decode();
     if (pendingLog) appendSerialOutput(pendingLog);
     document.getElementById('bluetoothStatus').textContent = 'ESP32 藍牙已中斷。';
@@ -4495,7 +4487,7 @@ function handleBluetoothDisconnect(event) {
     updateCommandButtonState();
     const livePill = document.getElementById('appLivePill');
     livePill.classList.remove('is-online', 'is-alert');
-    livePill.textContent = cloudSession ? '即時連線' : '待連線';
+    livePill.textContent = '待藍牙連線';
 }
 
 async function connectBluetoothMonitor() {
@@ -4556,7 +4548,7 @@ async function connectBluetoothMonitor() {
             status.style.color = '#ff8b95';
         }
         bluetoothSession = null;
-        if (cloudSession) void refreshCloudStatus();
+        clearBluetoothTelemetry();
         updateCommandButtonState();
     } finally {
         connectButton.disabled = Boolean(bluetoothSession);
@@ -4567,7 +4559,7 @@ function disconnectBluetoothMonitor() {
     const session = bluetoothSession;
     if (!session) return;
     bluetoothSession = null;
-    if (cloudSession) void refreshCloudStatus();
+    clearBluetoothTelemetry();
     const pendingLog = session.logDecoder.decode();
     if (pendingLog) appendSerialOutput(pendingLog);
     if (session.device.gatt && session.device.gatt.connected) {
@@ -4580,11 +4572,45 @@ function disconnectBluetoothMonitor() {
     updateCommandButtonState();
     const livePill = document.getElementById('appLivePill');
     livePill.classList.remove('is-online', 'is-alert');
-    livePill.textContent = cloudSession ? '即時連線' : '待連線';
+    livePill.textContent = '待藍牙連線';
     playUiSound('disconnect');
 }
 
+function clearBluetoothTelemetry() {
+    accelerationHistory.length = 0;
+    accelerationHistorySource = null;
+    ['accelXValue', 'accelYValue', 'accelZValue', 'accelMagnitudeValue',
+        'gyroXValue', 'gyroYValue', 'gyroZValue', 'temperatureValue']
+        .forEach(id => {
+            document.getElementById(id).textContent = '--';
+        });
+    document.getElementById('sensorStatus').textContent =
+        '感測資料僅透過藍牙接收；請連接 ESP32。';
+    document.getElementById('chartStatus').textContent =
+        '折線圖只使用藍牙即時資料；重新連線以繼續更新。';
+    document.getElementById('gyroscopeStatus').textContent =
+        '角速度與溫度只透過藍牙接收；請連接 ESP32。';
+    document.getElementById('deviceDetails').textContent =
+        '裝置狀態只透過藍牙接收；請連接 ESP32。';
+    document.getElementById('miAddress').textContent =
+        '等待藍牙裝置定位資料。';
+    document.getElementById('gpsStatusValue').textContent = '等待藍牙資料';
+    document.getElementById('deviceWifiStatusValue').textContent = '等待藍牙資料';
+    document.getElementById('alarmStatusValue').textContent = '等待藍牙資料';
+    document.getElementById('miStatus').textContent =
+        '裝置警報狀態只透過藍牙接收；請連接 ESP32。';
+    document.getElementById('gpsStatusTile').className = 'device-status-tile';
+    document.getElementById('deviceWifiStatusTile').className = 'device-status-tile';
+    document.getElementById('alarmStatusTile').className = 'device-status-tile';
+    document.getElementById('statusCard').className = 'mi-card';
+    document.getElementById('addrCard').className = 'mi-card';
+    esp32Coordinates = null;
+    updateLocationMap();
+    renderAccelerationChart();
+}
+
 function renderDeviceStatus(data) {
+    if (data.source !== 'bluetooth') return;
     const details = document.getElementById('deviceDetails');
     const statusText = document.getElementById('miStatus');
     const statusCard = document.getElementById('statusCard');
@@ -4618,7 +4644,7 @@ function renderDeviceStatus(data) {
         `device-status-tile ${hasGps ? 'is-safe' : ''}`;
     const wifiValue = document.getElementById('wifiStatusValue');
     const wifiLabel = bluetoothSession
-        ? cloudSession ? 'BLE 感測＋雲端同步' : '藍牙即時感測'
+        ? '藍牙即時裝置狀態'
         : cloudSession ? 'Adafruit IO 雲端' : '尚未連線';
     const wifiClass = bluetoothSession || cloudSession ? 'is-safe' : '';
     wifiValue.textContent = wifiLabel;
@@ -4688,88 +4714,6 @@ async function requestAio(path, options = {}) {
     return response;
 }
 
-async function readAioFeed(feedKey, optional = false) {
-    let response;
-    try {
-        response = await requestAio(`/feeds/${encodeURIComponent(feedKey)}/data/last`);
-    } catch (error) {
-        if (optional && error.status === 404) return null;
-        throw error;
-    }
-    const record = await response.json();
-    if (!record || !Object.hasOwn(record, 'value')) {
-        throw new Error(`Feed「${feedKey}」沒有可讀取的最新資料。`);
-    }
-    return record.value;
-}
-
-async function fetchCloudStatus() {
-    const [
-        latitudeValue,
-        longitudeValue,
-        gpsValidValue,
-        alarmValue,
-        accelXValue,
-        accelYValue,
-        accelZValue
-    ] = await Promise.all([
-        readAioFeed(AIO_FEEDS.latitude, true),
-        readAioFeed(AIO_FEEDS.longitude, true),
-        readAioFeed(AIO_FEEDS.gpsValid),
-        readAioFeed(AIO_FEEDS.alarm),
-        readAioFeed(AIO_FEEDS.accelX, true),
-        readAioFeed(AIO_FEEDS.accelY, true),
-        readAioFeed(AIO_FEEDS.accelZ, true)
-    ]);
-    const gpsValid = gpsValidValue === true || gpsValidValue === 1
-        || gpsValidValue === '1' || gpsValidValue === 'true';
-    const lat = latitudeValue === null ? NaN : Number(latitudeValue);
-    const lng = longitudeValue === null ? NaN : Number(longitudeValue);
-    const data = {
-        lat,
-        lng,
-        gpsValid,
-        fall: alarmValue === true || alarmValue === 1
-            || alarmValue === '1' || alarmValue === 'true',
-        source: 'cloud',
-        accelX: accelXValue === null ? null : Number(accelXValue),
-        accelY: accelYValue === null ? null : Number(accelYValue),
-        accelZ: accelZValue === null ? null : Number(accelZValue)
-    };
-    ['accelX', 'accelY', 'accelZ'].forEach(axis => {
-        if (!Number.isFinite(data[axis])) data[axis] = null;
-    });
-    if (gpsValid && !isValidCoordinate(lat, lng)) {
-        throw new Error('GPS 已標示有效，但雲端沒有有效的經緯度資料。');
-    }
-    renderDeviceStatus(data);
-}
-
-async function refreshCloudStatus() {
-    if (!cloudSession) return;
-    try {
-        await fetchCloudStatus();
-        const status = document.getElementById('cloudStatus');
-        status.textContent = '雲端已連線，ESP32 資料同步中。';
-        status.style.color = '#73dfb0';
-    } catch (error) {
-        console.error('讀取 Adafruit IO 資料失敗。', error);
-        const status = document.getElementById('cloudStatus');
-        status.textContent = `雲端資料讀取失敗：${error.message}`;
-        status.style.color = '#ff8b95';
-    }
-}
-
-function updateCloudPolling() {
-    if (cloudPollTimer !== null) {
-        window.clearInterval(cloudPollTimer);
-        cloudPollTimer = null;
-    }
-    if (cloudSession) {
-        cloudPollTimer = window.setInterval(refreshCloudStatus, 15000);
-    }
-}
-
 function restoreAioCredentials() {
     try {
         const username = localStorage.getItem(AIO_USERNAME_STORAGE_KEY);
@@ -4813,14 +4757,14 @@ async function connectAio(isAutomatic = false) {
     disconnectAio(false);
     cloudSession = { username, key };
     document.getElementById('connectCloudButton').disabled = true;
-    status.textContent = '正在連線並讀取 ESP32 最新資料...';
+    status.textContent = '正在驗證 Adafruit IO 帳號與金鑰...';
     status.style.color = '#adbad0';
     updateCommandButtonState();
 
     try {
-        await fetchCloudStatus();
+        await requestAio('/feeds');
         if (!cloudSession) return;
-        status.textContent = '雲端已連線，ESP32 資料同步中。';
+        status.textContent = '雲端已連線；本頁裝置狀態、MPU6050 資料與解除警報僅使用藍牙。';
         status.style.color = '#73dfb0';
         document.getElementById('disconnectCloudButton').disabled = false;
         try {
@@ -4831,15 +4775,16 @@ async function connectAio(isAutomatic = false) {
             status.textContent = '雲端已連線，但無法記住帳密；下次請手動輸入。';
             status.style.color = '#ffd27a';
         }
-        updateCloudPolling();
         if (!isAutomatic) playUiSound('connect');
     } catch (error) {
         disconnectAio(false);
         status.textContent = `雲端連線失敗：${error.message}`;
         status.style.color = '#ff8b95';
-        const livePill = document.getElementById('appLivePill');
-        livePill.classList.remove('is-online', 'is-alert');
-        livePill.textContent = '待連線';
+        if (!bluetoothSession) {
+            const livePill = document.getElementById('appLivePill');
+            livePill.classList.remove('is-online', 'is-alert');
+            livePill.textContent = '待藍牙連線';
+        }
         playUiSound('error');
     } finally {
         document.getElementById('connectCloudButton').disabled = false;
@@ -4849,10 +4794,6 @@ async function connectAio(isAutomatic = false) {
 
 function disconnectAio(updateStatus = true) {
     const wasConnected = Boolean(cloudSession);
-    if (cloudPollTimer !== null) {
-        window.clearInterval(cloudPollTimer);
-        cloudPollTimer = null;
-    }
     cloudSession = null;
     document.getElementById('disconnectCloudButton').disabled = true;
     updateCommandButtonState();
@@ -4861,8 +4802,10 @@ function disconnectAio(updateStatus = true) {
         status.textContent = '已中斷 Adafruit IO 連線。';
         status.style.color = '#adbad0';
         const livePill = document.getElementById('appLivePill');
-        livePill.classList.remove('is-online', 'is-alert');
-        livePill.textContent = '待連線';
+        if (!bluetoothSession) {
+            livePill.classList.remove('is-online', 'is-alert');
+            livePill.textContent = '待藍牙連線';
+        }
         if (wasConnected) playUiSound('disconnect');
     }
 }
@@ -4898,6 +4841,11 @@ async function sendCloudCommand(command) {
 }
 
 async function sendDeviceCommand(command) {
+    if (command === 'CLEAR' && !bluetoothSession) {
+        document.getElementById('miStatus').textContent =
+            '解除警報只透過藍牙傳送；請先連接 ESP32 藍牙。';
+        return;
+    }
     if (!bluetoothSession && !cloudSession) {
         document.getElementById('miStatus').textContent = '請先連接 ESP32 藍牙或 Adafruit IO 雲端。';
         return;

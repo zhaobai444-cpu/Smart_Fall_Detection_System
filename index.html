@@ -4683,7 +4683,7 @@ function handleBluetoothTelemetry(event) {
         session.lastTelemetryAt = Date.now();
         let justFell = false;
         if (typeof data.fall === 'boolean') {
-            justFell = data.fall && !session.lastFallActive;
+            justFell = data.fall && session.lastFallActive === false;
             session.lastFallActive = data.fall;
         }
         const deviceIssue = getDeviceIssue(data);
@@ -4697,8 +4697,9 @@ function handleBluetoothTelemetry(event) {
                 void showFallSystemNotification(data, session);
                 vibrateForAlert([700, 250, 700, 250, 700]);
             }
-            showFallAlertDialog(data);
+            if (!session.fallDialogDismissed) showFallAlertDialog(data);
         } else {
+            session.fallDialogDismissed = false;
             closeFallAlertDialog();
             if (deviceIssueChanged) {
                 void showDeviceIssueSystemNotification(deviceIssue, session);
@@ -4844,7 +4845,8 @@ async function connectBluetoothMonitor() {
             telemetryPollingTimer: null,
             notificationsEnabled: false,
             notificationPermission,
-            lastFallActive: false,
+            lastFallActive: null,
+            fallDialogDismissed: false,
             lastDeviceIssue: null,
             acknowledgedDeviceIssue: null
         };
@@ -5422,6 +5424,7 @@ document.getElementById('fallAlertConnectButton').addEventListener(
     () => void connectBluetoothMonitor()
 );
 document.getElementById('fallAlertDismissButton').addEventListener('click', () => {
+    if (bluetoothSession) bluetoothSession.fallDialogDismissed = true;
     document.getElementById('fallAlertDialog').close();
 });
 document.getElementById('fallAlertDialog').addEventListener('cancel', event => {

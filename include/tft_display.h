@@ -42,6 +42,19 @@ enum class WeatherPage : uint8_t {
   Daily
 };
 
+enum class WeatherFailureStage : uint8_t {
+  None,
+  Url,
+  Lock,
+  Memory,
+  Tls,
+  Write,
+  Buffer,
+  Read,
+  Json,
+  Mqtt
+};
+
 enum class AlarmDialog : uint8_t {
   None,
   RingingAction,
@@ -109,6 +122,8 @@ struct FrameState {
   bool alarmDialogClosing = false;
   bool gpsFix = false;
   bool weatherFetchFailed = false;
+  int weatherErrorCode = 0;
+  WeatherFailureStage weatherFailureStage = WeatherFailureStage::None;
   uint32_t gpsAgeMs = 0;
   double latitude = 0.0;
   double longitude = 0.0;

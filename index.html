@@ -2091,11 +2091,11 @@
         <p class="fall-alert-location" id="fallAlertLocation">正在取得裝置位置…</p>
         <button class="fall-alert-action fall-alert-connect" id="fallAlertConnectButton"
             type="button">連接 ESP32 藍牙</button>
-        <button class="fall-alert-action fall-alert-clear" id="fallAlertClearButton"
-            type="button" disabled>解除警報</button>
         <p id="fallAlertCommandStatus" role="status" aria-live="polite">
-            請使用藍牙傳送解除指令；裝置回報警報已解除後，警示才會關閉。
+            關閉這個提示不會解除裝置警報；警報仍會持續，可回到監控頁面的警報狀態卡使用解除功能。
         </p>
+        <button class="fall-alert-action fall-alert-connect" id="fallAlertDismissButton"
+            type="button">返回監控（警報仍持續）</button>
         <p class="fall-alert-note">
             手機鎖定或瀏覽器在背景暫停時，網站不能強制喚醒螢幕、解鎖手機或自動開啟頁面。請允許系統通知；點擊通知可返回此警示。
         </p>
@@ -4474,8 +4474,6 @@ function updateCommandButtonState() {
         Boolean(bluetoothSession && bluetoothSession.commandCharacteristic);
     document.getElementById('clearAlarmButton').disabled =
         !commandAvailable;
-    document.getElementById('fallAlertClearButton').disabled =
-        !commandAvailable;
     document.getElementById('fallAlertConnectButton').hidden =
         Boolean(bluetoothSession);
     const cloudStatusValue = document.getElementById('wifiStatusValue');
@@ -4486,11 +4484,9 @@ function updateCommandButtonState() {
     const dialog = document.getElementById('fallAlertDialog');
     if (dialog.open) {
         document.getElementById('fallAlertCommandStatus').textContent =
-            !bluetoothSession
-                ? '請先連接 ESP32 藍牙，再按「解除警報」。'
-                : commandAvailable
-                    ? '藍牙已連線；請按「解除警報」傳送指令。'
-                    : '藍牙命令通道不可用；請確認 ESP32 韌體支援解除警報命令。';
+            !bluetoothSession || !commandAvailable
+                ? '關閉這個提示不會解除裝置警報；警報仍會持續，可回到監控頁面使用解除功能。'
+                : '藍牙已連線；關閉提示後，可在警報狀態卡使用解除功能。';
     }
 }
 
@@ -4527,14 +4523,12 @@ function showFallAlertDialog(data) {
     if (dialog.open) return;
     updateCommandButtonState();
     document.getElementById('fallAlertCommandStatus').textContent =
-        bluetoothSession && !bluetoothSession.commandCharacteristic
-            ? '藍牙命令通道不可用；請確認 ESP32 韌體支援解除警報命令。'
-            : bluetoothSession
-                ? '請按「解除警報」傳送藍牙指令；裝置回報解除後警示才會關閉。'
-                : '請先連接 ESP32 藍牙，再按「解除警報」。';
+        bluetoothSession && bluetoothSession.commandCharacteristic
+            ? '藍牙已連線；關閉提示後，可在警報狀態卡使用解除功能。'
+            : '關閉這個提示不會解除裝置警報；警報仍會持續，可回到監控頁面使用解除功能。';
     dialog.showModal();
     const initialFocus = bluetoothSession
-        ? document.getElementById('fallAlertClearButton')
+        ? document.getElementById('fallAlertDismissButton')
         : document.getElementById('fallAlertConnectButton');
     if (!initialFocus.disabled && !initialFocus.hidden) initialFocus.focus();
 }
@@ -5427,17 +5421,8 @@ document.getElementById('fallAlertConnectButton').addEventListener(
     'click',
     () => void connectBluetoothMonitor()
 );
-document.getElementById('fallAlertClearButton').addEventListener('click', async () => {
-    const button = document.getElementById('fallAlertClearButton');
-    const status = document.getElementById('fallAlertCommandStatus');
-    button.disabled = true;
-    status.textContent = '正在透過藍牙傳送解除警報指令…';
-    const sent = await sendDeviceCommand('CLEAR');
-    status.textContent = sent
-        ? '解除指令已傳送，等待 ESP32 回報。警報仍在時可再次傳送。'
-        : '解除指令未能傳送；請確認藍牙連線後重試。';
-    button.disabled =
-        !bluetoothSession || !bluetoothSession.commandCharacteristic;
+document.getElementById('fallAlertDismissButton').addEventListener('click', () => {
+    document.getElementById('fallAlertDialog').close();
 });
 document.getElementById('fallAlertDialog').addEventListener('cancel', event => {
     event.preventDefault();

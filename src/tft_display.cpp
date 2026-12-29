@@ -1442,6 +1442,7 @@ void drawWeatherScreen(const TftDisplay::FrameState &state, bool fullClear) {
   static bool lastWifiConnected = false;
   static bool lastGpsFix = false;
   static bool lastWeatherFetchFailed = false;
+  static int lastWeatherErrorCode = 0;
   static unsigned long lastIconFrameAt = 0;
   const bool animateIcon =
       state.weather.available &&
@@ -1452,7 +1453,8 @@ void drawWeatherScreen(const TftDisplay::FrameState &state, bool fullClear) {
       state.weather.revision != lastWeatherRevision ||
       state.wifiConnected != lastWifiConnected ||
       state.gpsFix != lastGpsFix ||
-      state.weatherFetchFailed != lastWeatherFetchFailed;
+      state.weatherFetchFailed != lastWeatherFetchFailed ||
+      state.weatherErrorCode != lastWeatherErrorCode;
   if (!fullClear && !changed) {
     if (animateIcon) {
       tftPtr->fillRect(83, 33, 39, 43, 0x0864);
@@ -1467,6 +1469,7 @@ void drawWeatherScreen(const TftDisplay::FrameState &state, bool fullClear) {
   lastWifiConnected = state.wifiConnected;
   lastGpsFix = state.gpsFix;
   lastWeatherFetchFailed = state.weatherFetchFailed;
+  lastWeatherErrorCode = state.weatherErrorCode;
   if (state.weather.available &&
       state.weatherPage == TftDisplay::WeatherPage::Current) {
     lastIconFrameAt = millis();
@@ -1499,6 +1502,25 @@ void drawWeatherScreen(const TftDisplay::FrameState &state, bool fullClear) {
                               ? TftDisplay::TextId::WeatherError
                               : TftDisplay::TextId::LoadingWeather),
                      73, 1, COLOR_WARN);
+    if (state.gpsFix && state.wifiConnected && state.weatherFetchFailed) {
+      const char* stage = "ERR";
+      switch (state.weatherFailureStage) {
+        case TftDisplay::WeatherFailureStage::Url: stage = "URL"; break;
+        case TftDisplay::WeatherFailureStage::Lock: stage = "LOCK"; break;
+        case TftDisplay::WeatherFailureStage::Memory: stage = "MEM"; break;
+        case TftDisplay::WeatherFailureStage::Tls: stage = "TLS"; break;
+        case TftDisplay::WeatherFailureStage::Write: stage = "WRITE"; break;
+        case TftDisplay::WeatherFailureStage::Buffer: stage = "BUFFER"; break;
+        case TftDisplay::WeatherFailureStage::Read: stage = "READ"; break;
+        case TftDisplay::WeatherFailureStage::Json: stage = "JSON"; break;
+        case TftDisplay::WeatherFailureStage::Mqtt: stage = "MQTT"; break;
+        default: break;
+      }
+      char errorCode[24];
+      snprintf(errorCode, sizeof(errorCode), "%s %d",
+               stage, state.weatherErrorCode);
+      drawCenteredText(errorCode, 85, 1, COLOR_WARN);
+    }
   } else if (state.weatherPage == TftDisplay::WeatherPage::Current) {
     drawCenteredText(weatherConditionLabel(state.weather.weatherCode), 33, 1,
                      0xBDF7);

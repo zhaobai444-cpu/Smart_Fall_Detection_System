@@ -70,6 +70,8 @@ static constexpr unsigned long WEATHER_RETRY_INTERVAL_MS = 15000;
 static constexpr unsigned long WEATHER_TASK_RETRY_INTERVAL_MS = 5000;
 static constexpr unsigned long WEATHER_HTTP_TIMEOUT_MS = 8000;
 static constexpr size_t WEATHER_MAX_RESPONSE_BYTES = 2304;
+static constexpr unsigned long MPU_RETRY_INTERVAL_MS = 5000;
+static constexpr uint8_t MPU_READ_FAILURE_LIMIT = 3;
 // mbedTLS needs two 16 KiB record buffers plus setup headroom.
 static constexpr size_t WEATHER_TLS_MIN_BLOCK_BYTES = 33 * 1024;
 static constexpr unsigned long WIFI_STARTUP_HOME_DELAY_MS = 3000;
@@ -154,8 +156,9 @@ unsigned long wifiStartupRequestedAt = 0;
 bool timeWasSynchronized = false;
 bool timeSyncStarted = false;
 bool timeSyncFailed = false;
+std::atomic<bool> weatherTimeReady(false);
 bool oledReady = false;
-bool mpuReady = false;
+std::atomic<bool> mpuReady(false);
 bool sensorTaskStarted = false;
 bool bleStarted = false;
 bool bleAdvertisingStarted = false;
@@ -172,6 +175,10 @@ std::atomic<bool> pendingClearCommand(false);
 std::atomic<bool> pendingSensorFallNotice(false);
 std::atomic<bool> pendingWeatherRefresh(false);
 std::atomic<bool> weatherFetchFailed(false);
+std::atomic<bool> weatherRequestInProgress(false);
+std::atomic<int> weatherLastErrorCode(0);
+std::atomic<TftDisplay::WeatherFailureStage> weatherFailureStage(
+    TftDisplay::WeatherFailureStage::None);
 unsigned long lastWifiStatusReport = 0;
 unsigned long lastBleAdvertisingAttempt = 0;
 unsigned long lastMqttAttempt = 0;
@@ -205,6 +212,8 @@ double currentLatitude = 0;
 double currentLongitude = 0;
 uint8_t mapMagnification = 1;
 TinyGPSPlus gps;
+
+void logMessage(const String& msg);
 
 enum class BuzzerSignal : uint8_t {
   None,
@@ -521,6 +530,22 @@ bool weatherDeadlineActive(unsigned long deadline) {
   return static_cast<int32_t>(millis() - deadline) < 0;
 }
 
+const char* weatherFailureStageName(
+    TftDisplay::WeatherFailureStage stage) {
+  switch (stage) {
+    case TftDisplay::WeatherFailureStage::Url: return "URL";
+    case TftDisplay::WeatherFailureStage::Lock: return "LOCK";
+    case TftDisplay::WeatherFailureStage::Memory: return "MEM";
+    case TftDisplay::WeatherFailureStage::Tls: return "TLS";
+    case TftDisplay::WeatherFailureStage::Write: return "WRITE";
+    case TftDisplay::WeatherFailureStage::Buffer: return "BUFFER";
+    case TftDisplay::WeatherFailureStage::Read: return "READ";
+    case TftDisplay::WeatherFailureStage::Json: return "JSON";
+    case TftDisplay::WeatherFailureStage::Mqtt: return "MQTT";
+    default: return "UNKNOWN";
+  }
+}
+
 bool readWeatherLine(WiFiClientSecure& client, char* line, size_t capacity,
                     unsigned long deadline) {
   if (line == nullptr || capacity < 2) return false;
@@ -682,10 +707,10 @@ bool readWeatherResponse(WiFiClientSecure& client, int& responseCode,
 
 bool fetchWeather(double latitude, double longitude,
                   TftDisplay::WeatherData& reading, int& responseCode) {
-  char path[640];
-  const int pathLength = snprintf(
-      path, sizeof(path),
-      "/v1/forecast?latitude=%.6f&longitude=%.6f"
+  char request[896];
+  const int requestLength = snprintf(
+      request, sizeof(request),
+      "GET /v1/forecast?latitude=%.6f&longitude=%.6f"
       "&current=temperature_2m,apparent_temperature,relative_humidity_2m,"
       "precipitation,weather_code,pressure_msl,wind_speed_10m,"
       "wind_direction_10m,wind_gusts_10m,uv_index"
@@ -693,15 +718,23 @@ bool fetchWeather(double latitude, double longitude,
       "&forecast_hours=6"
       "&daily=weather_code,temperature_2m_max,temperature_2m_min,"
       "precipitation_probability_max,sunrise,sunset"
-      "&forecast_days=7&timezone=auto",
+      "&forecast_days=7&timezone=auto HTTP/1.1\r\n"
+      "Host: api.open-meteo.com\r\n"
+      "User-Agent: SmartFall/1.0\r\n"
+      "Accept: application/json\r\n"
+      "Accept-Encoding: identity\r\n"
+      "Connection: close\r\n\r\n",
       latitude, longitude);
-  if (pathLength <= 0 || static_cast<size_t>(pathLength) >= sizeof(path)) {
+  if (requestLength <= 0 ||
+      static_cast<size_t>(requestLength) >= sizeof(request)) {
+    weatherFailureStage.store(TftDisplay::WeatherFailureStage::Url);
     responseCode = -1;
     return false;
   }
 
   HttpsRequestLock::Guard httpsLock(pdMS_TO_TICKS(5000));
   if (!httpsLock.locked()) {
+    weatherFailureStage.store(TftDisplay::WeatherFailureStage::Lock);
     Serial.println(F("[Weather] HTTPS request lock timed out."));
     responseCode = -1;
     return false;
@@ -710,11 +743,12 @@ bool fetchWeather(double latitude, double longitude,
   const size_t largestBlock =
       heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
   if (largestBlock < WEATHER_TLS_MIN_BLOCK_BYTES) {
+    weatherFailureStage.store(TftDisplay::WeatherFailureStage::Memory);
     Serial.printf(
         "[Weather] HTTPS skipped: largest free block %u B is below %u B.\n",
         static_cast<unsigned>(largestBlock),
         static_cast<unsigned>(WEATHER_TLS_MIN_BLOCK_BYTES));
-    responseCode = -1;
+    responseCode = -32001;
     return false;
   }
 
@@ -724,34 +758,25 @@ bool fetchWeather(double latitude, double longitude,
   client.setHandshakeTimeout(WEATHER_HTTP_TIMEOUT_MS / 1000);
   Serial.println(F("[Weather] Starting direct HTTPS request (8 s timeout)."));
   if (!client.connect("api.open-meteo.com", 443, WEATHER_HTTP_TIMEOUT_MS)) {
+    weatherFailureStage.store(TftDisplay::WeatherFailureStage::Tls);
     char tlsError[128] = {};
     const int tlsCode = client.lastError(tlsError, sizeof(tlsError));
     Serial.printf(
-        "[Weather] HTTPS connect failed (TLS %d: %s, free=%u B, maxBlock=%u B).\n",
+        "[Weather] HTTPS connect failed (TLS %d: %s, WiFi=%d, RSSI=%d dBm, free=%u B, maxBlock=%u B).\n",
         tlsCode, tlsError[0] != '\0' ? tlsError : "no TLS detail",
+        static_cast<int>(WiFi.status()), WiFi.RSSI(),
         static_cast<unsigned>(ESP.getFreeHeap()),
         static_cast<unsigned>(
             heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
     client.stop();
-    responseCode = -1;
+    responseCode = tlsCode;
     return false;
   }
 
-  char request[896];
-  const int requestLength = snprintf(
-      request, sizeof(request),
-      "GET %s HTTP/1.1\r\n"
-      "Host: api.open-meteo.com\r\n"
-      "User-Agent: SmartFall/1.0\r\n"
-      "Accept: application/json\r\n"
-      "Accept-Encoding: identity\r\n"
-      "Connection: close\r\n\r\n",
-      path);
-  if (requestLength <= 0 ||
-      static_cast<size_t>(requestLength) >= sizeof(request) ||
-      client.write(reinterpret_cast<const uint8_t*>(request),
+  if (client.write(reinterpret_cast<const uint8_t*>(request),
                    static_cast<size_t>(requestLength)) !=
-          static_cast<size_t>(requestLength)) {
+      static_cast<size_t>(requestLength)) {
+    weatherFailureStage.store(TftDisplay::WeatherFailureStage::Write);
     Serial.println(F("[Weather] HTTPS request write failed."));
     client.stop();
     responseCode = -1;
@@ -761,6 +786,7 @@ bool fetchWeather(double latitude, double longitude,
   char* response = static_cast<char*>(
       heap_caps_malloc(WEATHER_MAX_RESPONSE_BYTES + 1, MALLOC_CAP_8BIT));
   if (response == nullptr) {
+    weatherFailureStage.store(TftDisplay::WeatherFailureStage::Buffer);
     Serial.printf(
         "[Weather] Could not allocate %u B response buffer (free=%u B, maxBlock=%u B).\n",
         static_cast<unsigned>(WEATHER_MAX_RESPONSE_BYTES + 1),
@@ -777,17 +803,20 @@ bool fetchWeather(double latitude, double longitude,
       responseLength);
   client.stop();
   if (!received) {
+    weatherFailureStage.store(TftDisplay::WeatherFailureStage::Read);
     Serial.printf("[Weather] HTTPS response read failed (HTTP %d, bytes=%u).\n",
                   responseCode, static_cast<unsigned>(responseLength));
     heap_caps_free(response);
-    responseCode = -1;
+    if (responseCode == HTTP_CODE_OK) responseCode = -3;
     return false;
   }
   const bool parsed = parseWeatherResponse(response, reading);
   heap_caps_free(response);
   if (!parsed) {
+    weatherFailureStage.store(TftDisplay::WeatherFailureStage::Json);
     Serial.printf("[Weather] Invalid API response (len=%u)\n",
                   static_cast<unsigned>(responseLength));
+    responseCode = -4;
     return false;
   }
   return true;
@@ -804,7 +833,8 @@ void weatherFetchTask(void*) {
   double lastLongitude = 0.0;
 
   for (;;) {
-    if (WiFi.status() != WL_CONNECTED || !allowWeatherFetch.load()) {
+    if (WiFi.status() != WL_CONNECTED || !allowWeatherFetch.load() ||
+        !weatherTimeReady.load()) {
       vTaskDelay(pdMS_TO_TICKS(500));
       continue;
     }
@@ -853,8 +883,12 @@ void weatherFetchTask(void*) {
     TftDisplay::WeatherData reading;
     int responseCode = -1;
     weatherFetchFailed.store(false);
+    weatherLastErrorCode.store(0);
+    weatherFailureStage.store(TftDisplay::WeatherFailureStage::None);
+    weatherRequestInProgress.store(true);
     lastFetchSucceeded = fetchWeather(location.latitude, location.longitude,
                                       reading, responseCode);
+    weatherRequestInProgress.store(false);
     lastAttempt = millis();
     Serial.printf(
         "[Weather] After request: free=%u B, maxBlock=%u B, stackHighWater=%u\n",
@@ -868,9 +902,16 @@ void weatherFetchTask(void*) {
                     reading.temperatureC, reading.weatherCode);
     } else {
       weatherFetchFailed.store(true);
-      Serial.printf(
-          "[Weather] Failed (HTTP %d or invalid response); retrying.\n",
-          responseCode);
+      weatherLastErrorCode.store(responseCode);
+      char summary[144];
+      snprintf(summary, sizeof(summary),
+               "[Weather] failed stage=%s code=%d wifi=%d rssi=%d free=%u maxBlock=%u",
+               weatherFailureStageName(weatherFailureStage.load()),
+               responseCode, static_cast<int>(WiFi.status()), WiFi.RSSI(),
+               static_cast<unsigned>(ESP.getFreeHeap()),
+               static_cast<unsigned>(
+                   heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
+      logMessage(String(summary));
     }
   }
 }
@@ -885,16 +926,18 @@ void startWeatherTask() {
       static_cast<int32_t>(now - weatherTaskNextStartAt) < 0) {
     return;
   }
-  // Keep the worker stack lean so TLS can allocate its record buffers.
   const BaseType_t taskCreated = xTaskCreatePinnedToCore(
-      weatherFetchTask, "Weather", 5120, nullptr, 1, nullptr, 0);
+      weatherFetchTask, "Weather", 6144, nullptr, 1, nullptr, 0);
   if (taskCreated == pdPASS) {
     weatherTaskStarted = true;
     weatherTaskNextStartAt = 0;
     weatherFetchFailed.store(false);
+    weatherFailureStage.store(TftDisplay::WeatherFailureStage::None);
   } else {
     weatherTaskNextStartAt = now + WEATHER_TASK_RETRY_INTERVAL_MS;
     weatherFetchFailed.store(true);
+    weatherLastErrorCode.store(-6);
+    weatherFailureStage.store(TftDisplay::WeatherFailureStage::Memory);
     Serial.printf(
         "[Weather] Background task creation failed: free=%u B, maxBlock=%u B; retry in %u ms.\n",
         static_cast<unsigned>(ESP.getFreeHeap()),
@@ -924,15 +967,19 @@ class FallBleServerCallbacks : public BLEServerCallbacks {
   }
 };
 
-void bleLogTask(void*) {
+void processBleLogQueue() {
+  static unsigned long lastChunkSentAt = 0;
+  if (bleLogQueue == nullptr || !bleClientConnected.load() ||
+      !bleLogCharacteristic || millis() - lastChunkSentAt < 20) {
+    return;
+  }
+
   BleLogChunk chunk;
-  for (;;) {
-    if (xQueueReceive(bleLogQueue, &chunk, portMAX_DELAY) != pdPASS) continue;
-    if (!bleClientConnected.load() || !bleLogCharacteristic) continue;
+  if (xQueueReceive(bleLogQueue, &chunk, 0) == pdPASS) {
     bleLogCharacteristic->setValue(std::string(
         reinterpret_cast<const char*>(chunk.data), chunk.length));
     bleLogCharacteristic->notify();
-    vTaskDelay(pdMS_TO_TICKS(20));
+    lastChunkSentAt = millis();
   }
 }
 
@@ -1038,7 +1085,8 @@ void sendBleStatusSnapshot() {
     logMessage("GPS 座標：" + String(location.latitude, 6) + ", " +
                String(location.longitude, 6));
   }
-  logMessage(String("MPU6050：") + (mpuReady ? "已啟動" : "未啟動"));
+  logMessage(String("MPU6050：") +
+             (mpuReady.load() ? "已啟動" : "未啟動"));
   logMessage(String("跌倒警報：") + (alarmTriggered.load() ? "觸發" : "未觸發"));
   logMessage(String("雲端連線：") + (mqttClient.connected() ? "Adafruit IO 已連線" : "未連線"));
   logOsmMapStatus();
@@ -1070,13 +1118,7 @@ void startBleServer() {
   if (bleLogQueue == nullptr) {
     Serial.println(F("[BLE] 日誌佇列建立失敗，藍牙日誌串流停用。"));
   } else {
-    const BaseType_t logTaskCreated = xTaskCreatePinnedToCore(
-        bleLogTask, "BleLog", 3072, nullptr, 1, nullptr, 0);
-    if (logTaskCreated != pdPASS) {
-      vQueueDelete(bleLogQueue);
-      bleLogQueue = nullptr;
-      Serial.println(F("[BLE] 日誌工作建立失敗，藍牙日誌串流停用。"));
-    }
+    Serial.println(F("[BLE] 日誌佇列已啟用，由主迴圈限速傳送。"));
   }
   pinMode(CLEAR_BUTTON_PIN, INPUT_PULLUP);
   bleStarted = true;
@@ -1124,7 +1166,7 @@ void updateBleData() {
   }
   payload[8] = (location.valid ? 0x01 : 0x00) |
                (alarmTriggered.load() ? 0x02 : 0x00) |
-               (mpuReady ? 0x04 : 0x00) |
+               (mpuReady.load() ? 0x04 : 0x00) |
                (wifiConnected ? 0x08 : 0x00);
   memcpy(payload + 9, &reading.accelerationXG, sizeof(float));
   memcpy(payload + 13, &reading.accelerationYG, sizeof(float));
@@ -1156,21 +1198,85 @@ void clearAlarm(const char* reason) {
   logMessage(String("警報已解除：") + reason);
 }
 
-void readFallSensor() {
-  if (!mpuReady) return;
-  static uint8_t consecutiveImpactSamples = 0;
+bool readMpu6050Reading(MpuReading& reading) {
+  constexpr uint8_t REGISTER_START = 0x3B;
+  constexpr size_t REGISTER_COUNT = 14;
+  Wire1.beginTransmission(MPU6050_I2CADDR_DEFAULT);
+  if (Wire1.write(REGISTER_START) != 1) {
+    Wire1.endTransmission();
+    return false;
+  }
+  if (Wire1.endTransmission(false) != 0 ||
+      Wire1.requestFrom(static_cast<uint8_t>(MPU6050_I2CADDR_DEFAULT),
+                        REGISTER_COUNT, true) != REGISTER_COUNT) {
+    while (Wire1.available()) Wire1.read();
+    return false;
+  }
 
-  sensors_event_t acceleration, rotation, temperature;
-  mpu.getEvent(&acceleration, &rotation, &temperature);
+  uint8_t registers[REGISTER_COUNT];
+  for (size_t index = 0; index < REGISTER_COUNT; ++index) {
+    const int value = Wire1.read();
+    if (value < 0) return false;
+    registers[index] = static_cast<uint8_t>(value);
+  }
+
+  const auto readSigned = [&registers](size_t index) {
+    const uint16_t value =
+        (static_cast<uint16_t>(registers[index]) << 8) | registers[index + 1];
+    return static_cast<int16_t>(value);
+  };
+  reading.accelerationXG = readSigned(0) / 4096.0f;
+  reading.accelerationYG = readSigned(2) / 4096.0f;
+  reading.accelerationZG = readSigned(4) / 4096.0f;
+  reading.temperatureCelsius = readSigned(6) / 340.0f + 36.53f;
+  reading.rotationXDegreesPerSecond = readSigned(8) / 65.5f;
+  reading.rotationYDegreesPerSecond = readSigned(10) / 65.5f;
+  reading.rotationZDegreesPerSecond = readSigned(12) / 65.5f;
+  return true;
+}
+
+void configureMpu() {
+  mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
+  mpu.setGyroRange(MPU6050_RANGE_500_DEG);
+  mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+}
+
+void readFallSensor() {
+  static uint8_t consecutiveImpactSamples = 0;
+  static uint8_t consecutiveReadFailures = 0;
+  static unsigned long nextMpuRetryAt = 0;
+
+  if (!mpuReady.load()) {
+    if (nextMpuRetryAt != 0 &&
+        static_cast<int32_t>(millis() - nextMpuRetryAt) < 0) {
+      return;
+    }
+    mpuReady.store(mpu.begin(MPU6050_I2CADDR_DEFAULT, &Wire1));
+    if (!mpuReady.load()) {
+      nextMpuRetryAt = millis() + MPU_RETRY_INTERVAL_MS;
+      Serial.println(F("[MPU] I2C recovery probe failed; retrying."));
+      return;
+    }
+    configureMpu();
+    consecutiveReadFailures = 0;
+    nextMpuRetryAt = 0;
+    Serial.println(F("[MPU] Sensor recovered."));
+  }
+
   MpuReading reading;
-  reading.accelerationXG = acceleration.acceleration.x / STANDARD_GRAVITY;
-  reading.accelerationYG = acceleration.acceleration.y / STANDARD_GRAVITY;
-  reading.accelerationZG = acceleration.acceleration.z / STANDARD_GRAVITY;
-  constexpr float RADIANS_TO_DEGREES = 57.2957795f;
-  reading.rotationXDegreesPerSecond = rotation.gyro.x * RADIANS_TO_DEGREES;
-  reading.rotationYDegreesPerSecond = rotation.gyro.y * RADIANS_TO_DEGREES;
-  reading.rotationZDegreesPerSecond = rotation.gyro.z * RADIANS_TO_DEGREES;
-  reading.temperatureCelsius = temperature.temperature;
+  if (!readMpu6050Reading(reading)) {
+    consecutiveImpactSamples = 0;
+    if (consecutiveReadFailures < MPU_READ_FAILURE_LIMIT) {
+      ++consecutiveReadFailures;
+    }
+    if (consecutiveReadFailures >= MPU_READ_FAILURE_LIMIT) {
+      mpuReady.store(false);
+      nextMpuRetryAt = millis() + MPU_RETRY_INTERVAL_MS;
+      Serial.println(F("[MPU] Repeated I2C read failures; pausing sensor reads."));
+    }
+    return;
+  }
+  consecutiveReadFailures = 0;
   setMpuReading(reading);
 
   const float totalG = sqrtf(reading.accelerationXG * reading.accelerationXG +
@@ -1313,6 +1419,8 @@ state.longitude = location.longitude;
 const TftDisplay::WeatherData weather = getWeatherReading();
 state.weather = weather;
 state.weatherFetchFailed = weatherFetchFailed.load();
+state.weatherErrorCode = weatherLastErrorCode.load();
+state.weatherFailureStage = weatherFailureStage.load();
 state.mapMagnification = mapMagnification;
 state.commandText = oledCommand;
 return state;
@@ -1476,7 +1584,10 @@ bool syncHttpFallbackTime() {
 }
 
 bool synchronizeClock() {
-  if (timeWasSynchronized) return true;
+  if (timeWasSynchronized) {
+    weatherTimeReady.store(true);
+    return true;
+  }
   if (!timeSyncStarted) {
     timeSyncStarted = true;
     timeSyncStartedAt = millis();
@@ -1486,6 +1597,7 @@ bool synchronizeClock() {
   struct tm timeInfo;
   if (getLocalTime(&timeInfo, 0)) {
     timeWasSynchronized = true;
+    weatherTimeReady.store(true);
     timeSyncStarted = false;
     timeSyncFailed = false;
     logMessage(F("網路時間同步成功。"));
@@ -1493,6 +1605,7 @@ bool synchronizeClock() {
   }
   if (millis() - timeSyncStartedAt >= 3500 && syncHttpFallbackTime()) {
     timeWasSynchronized = true;
+    weatherTimeReady.store(true);
     timeSyncStarted = false;
     timeSyncFailed = false;
     return true;
@@ -1516,6 +1629,10 @@ if (!wifiWasConnected) {
 wifiWasConnected = true;
 wifiConnectionLost = false;
 timeWasSynchronized = false;
+weatherTimeReady.store(false);
+weatherFetchFailed.store(false);
+weatherLastErrorCode.store(0);
+weatherFailureStage.store(TftDisplay::WeatherFailureStage::None);
 timeSyncStarted = false;
 timeSyncFailed = false;
 setOledScene(OledScene::WifiOnline);
@@ -1530,6 +1647,10 @@ if (wifiWasConnected) {
 wifiWasConnected = false;
 wifiConnectionLost = true;
 timeWasSynchronized = false;
+weatherTimeReady.store(false);
+weatherFetchFailed.store(false);
+weatherLastErrorCode.store(0);
+weatherFailureStage.store(TftDisplay::WeatherFailureStage::None);
 timeSyncStarted = false;
 timeSyncFailed = false;
 oledReturnScene = OledScene::WifiConnecting;
@@ -1585,19 +1706,17 @@ logMessage(F("Adafruit IO 尚未設定：請在 include/secrets.h 填入帳號�
 return false;
 }
 if (!timeWasSynchronized) return false;
+if (weatherRequestInProgress.load()) return false;
 const String clientId = String("SmartFall-") + String(ESP.getEfuseMac(), HEX);
 setOledScene(OledScene::CloudConnecting);
 logMessage(F("正在連線 Adafruit IO..."));
-bool connected = false;
-{
-  HttpsRequestLock::Guard httpsLock;
-  if (!httpsLock.locked()) {
-    logMessage(F("[HTTPS] Could not acquire request lock for Adafruit IO."));
-    return false;
-  }
-  connected = mqttClient.connect(clientId.c_str(), SMART_FALL_AIO_USERNAME,
-         SMART_FALL_AIO_KEY);
+HttpsRequestLock::Guard httpsLock(pdMS_TO_TICKS(0));
+if (!httpsLock.locked()) {
+  logMessage(F("[HTTPS] Could not acquire request lock for Adafruit IO."));
+  return false;
 }
+const bool connected = mqttClient.connect(
+    clientId.c_str(), SMART_FALL_AIO_USERNAME, SMART_FALL_AIO_KEY);
 if (!connected) {
 oledReturnScene = OledScene::WifiOnline;
 setOledScene(OledScene::CloudError, DISPLAY_TRANSIENT_SCENE_MS);
@@ -1616,13 +1735,19 @@ return true;
 bool publishAioValue(const char* feed, const char* label, const char* value) {
 const String topic = String(SMART_FALL_AIO_USERNAME) + "/feeds/" + feed;
 if (!mqttClient.publish(topic.c_str(), value)) {
-logMessage(String("上傳失敗：") + label);
+mqttClient.disconnect();
+lastMqttAttempt = millis();
+Serial.printf("[AIO] Publish failed (%s); connection closed for retry.\n",
+              label);
 return false;
 }
 logMessage(String("已上傳 ") + label + " = " + value);
 return true;
 }
 void publishDeviceData() {
+  if (weatherRequestInProgress.load()) {
+    return;
+  }
   if (!aioCredentialsConfigured()) {
     if (!aioSetupNoticeShown) {
       aioSetupNoticeShown = true;
@@ -1637,7 +1762,14 @@ void publishDeviceData() {
     connectAio();
     return;
   }
-  mqttClient.loop();
+  HttpsRequestLock::Guard httpsLock(pdMS_TO_TICKS(0));
+  if (!httpsLock.locked() || weatherRequestInProgress.load()) return;
+  if (!mqttClient.loop()) {
+    if (mqttClient.connected()) mqttClient.disconnect();
+    lastMqttAttempt = millis();
+    Serial.println(F("[AIO] MQTT loop failed; reconnect will be retried."));
+    return;
+  }
 
   static uint8_t publishStep = 0;
   static bool cycleSuccess = true;
@@ -1666,19 +1798,19 @@ void publishDeviceData() {
       stepOk = publishAioValue("fall-alarm", "跌倒警報", alarmTriggered.load() ? "1" : "0");
       break;
     case 4:
-      if (mpuReady) {
+      if (mpuReady.load()) {
         const MpuReading reading = getMpuReading();
         stepOk = publishAioValue("fall-accel-x-g", "X 軸加速度", String(reading.accelerationXG, 3).c_str());
       }
       break;
     case 5:
-      if (mpuReady) {
+      if (mpuReady.load()) {
         const MpuReading reading = getMpuReading();
         stepOk = publishAioValue("fall-accel-y-g", "Y 軸加速度", String(reading.accelerationYG, 3).c_str());
       }
       break;
     case 6:
-      if (mpuReady) {
+      if (mpuReady.load()) {
         const MpuReading reading = getMpuReading();
         stepOk = publishAioValue("fall-accel-z-g", "Z 軸加速度", String(reading.accelerationZG, 3).c_str());
       }
@@ -2760,6 +2892,8 @@ void loop() {
       state.weatherPage = wifiTestWeatherPage;
       state.weather = getWeatherReading();
       state.weatherFetchFailed = weatherFetchFailed.load();
+      state.weatherErrorCode = weatherLastErrorCode.load();
+      state.weatherFailureStage = weatherFailureStage.load();
       TftDisplay::DisplayScene scene = TftDisplay::DisplayScene::Home;
       if (wifiTestView == WifiTestView::Menu) {
         scene = TftDisplay::DisplayScene::FunctionMenu;
@@ -2816,11 +2950,9 @@ HttpsRequestLock::mutex = xSemaphoreCreateMutex();
 if (HttpsRequestLock::mutex == nullptr) {
   Serial.println(F("[HTTPS] Could not create request mutex."));
 }
-mpuReady = mpu.begin(MPU6050_I2CADDR_DEFAULT, &Wire1);
-if (mpuReady) {
-mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
-mpu.setGyroRange(MPU6050_RANGE_500_DEG);
-mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+mpuReady.store(mpu.begin(MPU6050_I2CADDR_DEFAULT, &Wire1));
+if (mpuReady.load()) {
+configureMpu();
 Serial.println(F("MPU6050 初始化成功。"));
 } else {
 Serial.println(F("MPU6050 初始化失敗，請檢查 I2C 接線。"));
@@ -2829,7 +2961,7 @@ Serial2.begin(9600, SERIAL_8N1, 16, 17);
 Serial.println(F("GPS 序列埠已啟動。"));
 // secureClient.setCACert(AIO_ROOT_CA);
 mqttClient.setServer(AIO_HOST, AIO_PORT);
-mqttClient.setServer(AIO_HOST, AIO_PORT);
+mqttClient.setKeepAlive(45);
 mqttClient.setCallback(onMqttMessage);
 esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
 BLEDevice::init(BLE_DEVICE_NAME);
@@ -2885,7 +3017,7 @@ if (location.valid && currentGpsFix()) {
   message += " | GPS:搜尋中 收到字元:" + String(gps.charsProcessed());
 }
 
-if (mpuReady) {
+if (mpuReady.load()) {
   const MpuReading reading = getMpuReading();
   message += " | MPU6050:已啟動 加速度(g) X:" +
       String(reading.accelerationXG, 3) + " Y:" +
@@ -2939,6 +3071,7 @@ void loop() {
     sendBleStatusSnapshot();
   }
   prevBleConnected = nowBleConnected;
+  processBleLogQueue();
 if (pendingBleConnectBeep.exchange(false) && !alarmTriggered.load()) {
   beginBuzzerSignal(BuzzerSignal::GpsAcquired);
 }
@@ -3025,7 +3158,13 @@ if (wifiTestHomeReady) {
     processWifiTestButton();
   }
 
-  allowWeatherFetch.store(wifiTestView == WifiTestView::Weather);
+  const bool weatherPageActive = wifiTestView == WifiTestView::Weather;
+  const bool wasWeatherPageActive = allowWeatherFetch.exchange(weatherPageActive);
+  if (weatherPageActive && !wasWeatherPageActive) {
+    weatherFetchFailed.store(false);
+    weatherLastErrorCode.store(0);
+    weatherFailureStage.store(TftDisplay::WeatherFailureStage::None);
+  }
   if (allowWeatherFetch.load() && !weatherTaskStarted) {
     startWeatherTask();
   }

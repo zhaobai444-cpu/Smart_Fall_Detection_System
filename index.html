@@ -1118,6 +1118,8 @@
             cursor: pointer;
         }
         .connection-actions button:hover { background: #f6fafe; }
+        .motion-capture-panel { margin-top: 14px; padding-top: 12px; border-top: 1px solid #e5e7eb; }
+        .motion-capture-progress { display: block; width: 100%; height: 8px; margin-top: 10px; }
         .cloud-credentials { display: grid; gap: 10px; margin-top: 12px; }
         .cloud-credentials label { display: grid; gap: 5px; color: #3c4043; font-size: 13px; }
         .cloud-credentials input {
@@ -1967,6 +1969,24 @@
                     <button type="button" id="disconnectBluetoothButton" disabled>中斷藍牙</button>
                 </div>
                 <p class="card-subtitle">需要 HTTPS 或 localhost，以及支援 Web Bluetooth 的瀏覽器；選取「ESP32_Fall_Monitor」裝置即可開始接收即時資料。首次連線時可允許系統通知；若手機省電或瀏覽器暫停背景藍牙，通知可能延遲。</p>
+                <div class="motion-capture-panel">
+                    <strong>動作樣本採集（每次 10 秒）</strong>
+                    <p id="motionCaptureStatus" role="status">連接藍牙後，選擇動作開始採集；完成時手錶會鳴叫提示。</p>
+                    <div class="connection-actions">
+                        <button type="button" data-motion-capture-label="LOW_MOTION" disabled>靜止</button>
+                        <button type="button" data-motion-capture-label="WALKING" disabled>走路</button>
+                        <button type="button" data-motion-capture-label="UNSTEADY" disabled>步伐不穩</button>
+                        <button type="button" data-motion-capture-label="RUNNING" disabled>跑步</button>
+                        <button type="button" data-motion-capture-label="FALL_SIM" disabled>安全模擬</button>
+                    </div>
+                    <progress class="motion-capture-progress" id="motionCaptureProgress" max="100" value="0"></progress>
+                    <div class="connection-actions">
+                        <button type="button" id="stopMotionCaptureButton" disabled>停止採集</button>
+                        <button type="button" id="downloadMotionCaptureButton" disabled>下載 CSV（0）</button>
+                        <button type="button" id="clearMotionCaptureButton" disabled>清除樣本</button>
+                    </div>
+                    <p class="card-subtitle">樣本暫存於目前瀏覽器頁面，請完成後下載 CSV。安全模擬只供受保護的模擬動作，請勿無保護地跌倒。</p>
+                </div>
             </div>
             <div class="mi-card" id="cloudCard">
                 <h3>☁️ Adafruit IO 遠端連線</h3>
@@ -3972,6 +3992,13 @@ let streetViewPickMode = false;
 let cloudSession = null;
 let aioAutoConnectStarted = false;
 let bluetoothSession = null;
+let motionCaptureSamples = [];
+let motionCaptureLogBuffer = '';
+let motionCaptureCountdown = null;
+let motionCaptureDeadline = 0;
+let motionCaptureDurationMs = 10000;
+let motionCaptureActive = false;
+let motionCaptureLabel = '';
 let serialPort = null;
 let serialReader = null;
 let serialReadTask = null;
@@ -3986,6 +4013,13 @@ const BLE_UUIDS = {
     data: '8fafc202-1fb5-459e-8fcc-c5c9c331914b',
     command: '8fafc203-1fb5-459e-8fcc-c5c9c331914b',
     log: '8fafc204-1fb5-459e-8fcc-c5c9c331914b'
+};
+const MOTION_CAPTURE_LABELS = {
+    LOW_MOTION: '靜止',
+    WALKING: '走路',
+    UNSTEADY: '步伐不穩',
+    RUNNING: '跑步',
+    FALL_SIM: '安全模擬'
 };
 const AIO_USERNAME_STORAGE_KEY = 'smartFall.aioUsername';
 const AIO_KEY_STORAGE_KEY = 'smartFall.aioKey';
@@ -4488,6 +4522,7 @@ function updateCommandButtonState() {
                 ? '關閉這個提示不會解除裝置警報；警報仍會持續，可回到監控頁面使用解除功能。'
                 : '藍牙已連線；關閉提示後，可在警報狀態卡使用解除功能。';
     }
+    updateMotionCaptureControls();
 }
 
 function getFallNotificationStatus(permission) {
@@ -4755,10 +4790,183 @@ async function pollBluetoothTelemetry(session) {
 
 function handleBluetoothLog(event) {
     if (!bluetoothSession) return;
-    appendSerialOutput(bluetoothSession.logDecoder.decode(
+    const text = bluetoothSession.logDecoder.decode(
         event.target.value,
         { stream: true }
-    ));
+    );
+    appendSerialOutput(text);
+    processMotionCaptureLog(text);
+}
+
+function updateMotionCaptureControls() {
+    const commandAvailable =
+        Boolean(bluetoothSession && bluetoothSession.commandCharacteristic);
+    document.querySelectorAll('[data-motion-capture-label]').forEach(button => {
+        button.disabled = !commandAvailable || motionCaptureActive;
+    });
+    document.getElementById('stopMotionCaptureButton').disabled =
+        !commandAvailable || !motionCaptureActive;
+    document.getElementById('downloadMotionCaptureButton').disabled =
+        motionCaptureSamples.length === 0;
+    document.getElementById('downloadMotionCaptureButton').textContent =
+        `下載 CSV（${motionCaptureSamples.length}）`;
+    document.getElementById('clearMotionCaptureButton').disabled =
+        motionCaptureSamples.length === 0 || motionCaptureActive;
+}
+
+function updateMotionCaptureCountdown() {
+    const remainingMs = Math.max(0, motionCaptureDeadline - Date.now());
+    const progress = document.getElementById('motionCaptureProgress');
+    progress.value = 100 * (1 - remainingMs / motionCaptureDurationMs);
+    if (remainingMs === 0) {
+        window.clearInterval(motionCaptureCountdown);
+        motionCaptureCountdown = null;
+        document.getElementById('motionCaptureStatus').textContent =
+            '採集時間已到，等待 ESP32 完成通知…';
+        return;
+    }
+    const label = MOTION_CAPTURE_LABELS[motionCaptureLabel] || motionCaptureLabel;
+    document.getElementById('motionCaptureStatus').textContent =
+        `正在採集「${label}」：剩餘 ${Math.ceil(remainingMs / 1000)} 秒，已收到 ${motionCaptureSamples.length} 筆。`;
+}
+
+function beginMotionCaptureUi(label, durationSeconds) {
+    if (motionCaptureCountdown !== null) {
+        window.clearInterval(motionCaptureCountdown);
+    }
+    motionCaptureActive = true;
+    motionCaptureLabel = label;
+    motionCaptureDurationMs = durationSeconds * 1000;
+    motionCaptureDeadline = Date.now() + motionCaptureDurationMs;
+    document.getElementById('motionCaptureStatus').style.color = '';
+    document.getElementById('motionCaptureProgress').value = 0;
+    updateMotionCaptureControls();
+    updateMotionCaptureCountdown();
+    motionCaptureCountdown = window.setInterval(updateMotionCaptureCountdown, 250);
+}
+
+function finishMotionCaptureUi(message, completed) {
+    if (motionCaptureCountdown !== null) {
+        window.clearInterval(motionCaptureCountdown);
+        motionCaptureCountdown = null;
+    }
+    motionCaptureActive = false;
+    motionCaptureLabel = '';
+    motionCaptureDeadline = 0;
+    document.getElementById('motionCaptureProgress').value = completed ? 100 : 0;
+    document.getElementById('motionCaptureStatus').textContent = message;
+    document.getElementById('motionCaptureStatus').style.color = '';
+    updateMotionCaptureControls();
+}
+
+function processMotionCaptureLog(text) {
+    if (!text) return;
+    motionCaptureLogBuffer += text;
+    const lines = motionCaptureLogBuffer.split(/\r?\n/);
+    motionCaptureLogBuffer = lines.pop();
+    if (motionCaptureLogBuffer.length > 2048) {
+        motionCaptureLogBuffer =
+            motionCaptureLogBuffer.slice(-512);
+    }
+    lines.forEach(rawLine => {
+        const line = rawLine.trim();
+        const dataStart = line.indexOf('DATA,');
+        if (dataStart >= 0) {
+            const dataLine = line.slice(dataStart);
+            const fields = dataLine.split(',');
+            const validData = fields.length === 8
+                && /^\d+$/.test(fields[1])
+                && Boolean(MOTION_CAPTURE_LABELS[fields[2]])
+                && fields.slice(4).every(value =>
+                    value !== '' && Number.isFinite(Number(value))
+                );
+            if (validData) {
+                motionCaptureSamples.push(dataLine.slice(5));
+                updateMotionCaptureControls();
+                if (motionCaptureActive) updateMotionCaptureCountdown();
+            }
+        } else if (line.startsWith('CAPTURE_STARTED,')) {
+            const fields = line.split(',');
+            const seconds = Number(fields[2]);
+            if (fields.length === 3 && Number.isFinite(seconds) && seconds > 0) {
+                if (!motionCaptureActive) {
+                    beginMotionCaptureUi(fields[1], seconds);
+                }
+            }
+        } else if (line.startsWith('CAPTURE_DONE,')) {
+            const label = line.slice('CAPTURE_DONE,'.length);
+            const friendlyLabel = MOTION_CAPTURE_LABELS[label] || label;
+            finishMotionCaptureUi(
+                `「${friendlyLabel}」採集完成，手錶已鳴叫提示；共收到 ${motionCaptureSamples.length} 筆。`,
+                true
+            );
+        } else if (line === 'CAPTURE_STOPPED') {
+            finishMotionCaptureUi(
+                `採集已停止；目前已收到 ${motionCaptureSamples.length} 筆。`,
+                false
+            );
+        } else if (line === 'CAPTURE_BUSY') {
+            finishMotionCaptureUi(
+                'ESP32 正在執行其他採集或無法辨識標籤，請稍後再試。',
+                false
+            );
+        }
+    });
+}
+
+async function writeMotionCaptureCommand(command) {
+    const characteristic =
+        bluetoothSession && bluetoothSession.commandCharacteristic;
+    if (!characteristic) throw new Error('請先連接 ESP32 藍牙。');
+    const commandValue = new TextEncoder().encode(command);
+    if (characteristic.properties.write &&
+        typeof characteristic.writeValueWithResponse === 'function') {
+        await characteristic.writeValueWithResponse(commandValue);
+    } else if (characteristic.properties.writeWithoutResponse &&
+        typeof characteristic.writeValueWithoutResponse === 'function') {
+        await characteristic.writeValueWithoutResponse(commandValue);
+    } else {
+        throw new Error('ESP32 藍牙命令特徵不支援寫入。');
+    }
+}
+
+async function startMotionCapture(label) {
+    if (motionCaptureActive) return;
+    beginMotionCaptureUi(label, 10);
+    try {
+        await writeMotionCaptureCommand(`SAMPLE,${label}`);
+    } catch (error) {
+        console.error('啟動動作採集失敗。', error);
+        finishMotionCaptureUi(`動作採集啟動失敗：${error.message}`, false);
+        document.getElementById('motionCaptureStatus').style.color = '#ff8b95';
+    }
+}
+
+async function stopMotionCapture() {
+    if (!motionCaptureActive) return;
+    try {
+        await writeMotionCaptureCommand('SAMPLE,STOP');
+    } catch (error) {
+        console.error('停止動作採集失敗。', error);
+        document.getElementById('motionCaptureStatus').textContent =
+            `停止採集命令傳送失敗：${error.message}`;
+        document.getElementById('motionCaptureStatus').style.color = '#ff8b95';
+    }
+}
+
+function downloadMotionCaptureCsv() {
+    if (motionCaptureSamples.length === 0) return;
+    const header =
+        'ms,label,rule_class,std_acc_g,gyro_energy_dps2,delta_pitch_deg,peak_to_peak_g';
+    const csv = `\uFEFF${header}\r\n${motionCaptureSamples.join('\r\n')}`;
+    const url = URL.createObjectURL(
+        new Blob([csv], { type: 'text/csv;charset=utf-8' })
+    );
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `motion-samples-${new Date().toISOString().replace(/[:.]/g, '-')}.csv`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function handleBluetoothDisconnect(event) {
@@ -4770,7 +4978,14 @@ function handleBluetoothDisconnect(event) {
     }
     clearBluetoothTelemetry();
     const pendingLog = session.logDecoder.decode();
-    if (pendingLog) appendSerialOutput(pendingLog);
+    if (pendingLog) {
+        appendSerialOutput(pendingLog);
+        processMotionCaptureLog(pendingLog);
+    }
+    if (motionCaptureActive) {
+        finishMotionCaptureUi('藍牙已中斷，ESP32 已取消此次採集。', false);
+    }
+    motionCaptureLogBuffer = '';
     document.getElementById('bluetoothStatus').textContent = 'ESP32 藍牙已中斷。';
     document.getElementById('bluetoothStatus').style.color = '#ff8b95';
     document.getElementById('disconnectBluetoothButton').disabled = true;
@@ -4921,7 +5136,14 @@ function disconnectBluetoothMonitor() {
     }
     clearBluetoothTelemetry();
     const pendingLog = session.logDecoder.decode();
-    if (pendingLog) appendSerialOutput(pendingLog);
+    if (pendingLog) {
+        appendSerialOutput(pendingLog);
+        processMotionCaptureLog(pendingLog);
+    }
+    if (motionCaptureActive) {
+        finishMotionCaptureUi('藍牙已中斷，ESP32 已取消此次採集。', false);
+    }
+    motionCaptureLogBuffer = '';
     if (session.device.gatt && session.device.gatt.connected) {
         session.device.gatt.disconnect();
     }
@@ -5415,6 +5637,26 @@ document.getElementById('connectBluetoothButton').addEventListener('click', conn
 document.getElementById('disconnectBluetoothButton').addEventListener('click', disconnectBluetoothMonitor);
 document.getElementById('connectSerialButton').addEventListener('click', connectSerialMonitor);
 document.getElementById('disconnectSerialButton').addEventListener('click', disconnectSerialMonitor);
+document.querySelectorAll('[data-motion-capture-label]').forEach(button => {
+    button.addEventListener('click', () => {
+        startMotionCapture(button.dataset.motionCaptureLabel);
+    });
+});
+document.getElementById('stopMotionCaptureButton').addEventListener(
+    'click',
+    stopMotionCapture
+);
+document.getElementById('downloadMotionCaptureButton').addEventListener(
+    'click',
+    downloadMotionCaptureCsv
+);
+document.getElementById('clearMotionCaptureButton').addEventListener('click', () => {
+    motionCaptureSamples = [];
+    document.getElementById('motionCaptureStatus').textContent =
+        '樣本已清除；連接藍牙後可開始下一輪採集。';
+    document.getElementById('motionCaptureProgress').value = 0;
+    updateMotionCaptureControls();
+});
 document.getElementById('clearSerialButton').addEventListener('click', () => {
     document.getElementById('serialOutput').textContent = '';
 });
@@ -5423,6 +5665,7 @@ document.getElementById('fallAlertConnectButton').addEventListener(
     'click',
     () => void connectBluetoothMonitor()
 );
+updateMotionCaptureControls();
 document.getElementById('fallAlertDismissButton').addEventListener('click', () => {
     if (bluetoothSession) bluetoothSession.fallDialogDismissed = true;
     document.getElementById('fallAlertDialog').close();

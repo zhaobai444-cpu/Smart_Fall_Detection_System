@@ -406,6 +406,60 @@ void drawMenuCard(const String &label, int16_t y, bool selected) {
                         ST77XX_WHITE, fillColor);
 }
 
+void drawWeatherMenuIcon(int16_t cx, int16_t cy) {
+  tftPtr->fillCircle(cx + 6, cy - 5, 4, COLOR_WARN);
+  tftPtr->drawLine(cx + 6, cy - 12, cx + 6, cy - 10, COLOR_WARN);
+  tftPtr->drawLine(cx + 12, cy - 5, cx + 14, cy - 5, COLOR_WARN);
+  tftPtr->drawLine(cx, cy - 5, cx - 2, cy - 5, COLOR_WARN);
+  tftPtr->fillCircle(cx - 4, cy + 2, 5, COLOR_ACCENT);
+  tftPtr->fillCircle(cx + 2, cy - 1, 6, COLOR_ACCENT);
+  tftPtr->fillCircle(cx + 8, cy + 3, 4, COLOR_ACCENT);
+  tftPtr->fillRoundRect(cx - 9, cy + 1, 19, 7, 3, COLOR_ACCENT);
+}
+
+void drawLanguageMenuIcon(int16_t cx, int16_t cy) {
+  tftPtr->drawCircle(cx, cy, 10, COLOR_ACCENT);
+  tftPtr->drawFastHLine(cx - 8, cy, 17, COLOR_ACCENT);
+  tftPtr->drawFastHLine(cx - 6, cy - 5, 13, COLOR_ACCENT);
+  tftPtr->drawFastHLine(cx - 6, cy + 5, 13, COLOR_ACCENT);
+  tftPtr->drawLine(cx, cy - 9, cx, cy + 9, COLOR_ACCENT);
+  tftPtr->drawLine(cx - 5, cy - 8, cx - 5, cy + 8, COLOR_ACCENT);
+  tftPtr->drawLine(cx + 5, cy - 8, cx + 5, cy + 8, COLOR_ACCENT);
+}
+
+void drawAlarmMenuIcon(int16_t cx, int16_t cy) {
+  tftPtr->drawCircle(cx, cy, 8, COLOR_WARN);
+  tftPtr->drawLine(cx, cy, cx, cy - 5, COLOR_WARN);
+  tftPtr->drawLine(cx, cy, cx + 4, cy + 2, COLOR_WARN);
+  tftPtr->drawLine(cx - 6, cy - 8, cx - 9, cy - 12, COLOR_ACCENT);
+  tftPtr->drawLine(cx + 6, cy - 8, cx + 9, cy - 12, COLOR_ACCENT);
+  tftPtr->drawLine(cx - 5, cy + 8, cx - 8, cy + 11, COLOR_ACCENT);
+  tftPtr->drawLine(cx + 5, cy + 8, cx + 8, cy + 11, COLOR_ACCENT);
+}
+
+void drawFunctionMenuTile(uint8_t index, int16_t x, int16_t y,
+                          bool selected) {
+  constexpr int16_t TILE_SIZE = 42;
+  const uint16_t fillColor = selected ? 0x2104 : 0x1082;
+  const uint16_t borderColor = selected ? COLOR_ACCENT : 0x4208;
+  tftPtr->fillRoundRect(x, y, TILE_SIZE, TILE_SIZE, 7, fillColor);
+  tftPtr->drawRoundRect(x, y, TILE_SIZE, TILE_SIZE, 7, borderColor);
+  if (selected) {
+    tftPtr->drawRoundRect(x + 2, y + 2, TILE_SIZE - 4, TILE_SIZE - 4, 5,
+                          borderColor);
+  }
+
+  const int16_t cx = x + TILE_SIZE / 2;
+  const int16_t cy = y + TILE_SIZE / 2;
+  if (index == 0) {
+    drawWeatherMenuIcon(cx, cy);
+  } else if (index == 1) {
+    drawLanguageMenuIcon(cx, cy);
+  } else {
+    drawAlarmMenuIcon(cx, cy);
+  }
+}
+
 void drawBouncingSelection(int16_t rowY, int16_t x, int16_t width,
                            int16_t height, int16_t dotX,
                            unsigned long elapsed) {
@@ -649,33 +703,21 @@ void drawWatchHome(const TftDisplay::FrameState &state, bool fullClear) {
 void drawFunctionMenu(const TftDisplay::FrameState &state, bool fullClear) {
   static uint8_t lastSelection = 0xFF;
   const bool redraw = fullClear || state.menuSelection != lastSelection;
-  if (!redraw && !menuBounceActive) return;
+  if (!redraw) return;
   lastSelection = state.menuSelection;
-  const String menuItems[] = {
-      String("01  ") + TftDisplay::text(activeLanguage, TftDisplay::TextId::Weather),
-      String("02  ") + TftDisplay::text(activeLanguage, TftDisplay::TextId::Language),
-      String("03  ") + TftDisplay::text(activeLanguage, TftDisplay::TextId::AlarmClock)};
-  constexpr int16_t CARD_Y[] = {33, 78, 123};
-  if (redraw) {
-    if (fullClear) {
-      drawEmbeddedJpeg({FUNCTION_MENU_JPG, sizeof(FUNCTION_MENU_JPG)}, 0, 0);
-    }
-    tftPtr->fillRect(0, 0, SCREEN_W, 20, COLOR_HEADER_BG);
-    drawCenteredText(TftDisplay::text(activeLanguage,
-                                      TftDisplay::TextId::FunctionMenu),
-                     6, 1, ST77XX_WHITE);
+  constexpr int16_t TILE_X[] = {15, 71, 43};
+  constexpr int16_t TILE_Y[] = {34, 34, 88};
 
-    for (uint8_t index = 0; index < 3; ++index) {
-      drawMenuCard(menuItems[index], CARD_Y[index],
-                   index == state.menuSelection);
-    }
+  tftPtr->fillScreen(COLOR_BG);
+  tftPtr->fillRect(0, 0, SCREEN_W, 20, COLOR_HEADER_BG);
+  drawCenteredText(TftDisplay::text(activeLanguage,
+                                    TftDisplay::TextId::FunctionMenu),
+                   6, 1, ST77XX_WHITE);
+
+  for (uint8_t index = 0; index < 3; ++index) {
+    drawFunctionMenuTile(index, TILE_X[index], TILE_Y[index],
+                         index == state.menuSelection);
   }
-
-  const int16_t rowY = CARD_Y[state.menuSelection];
-  const unsigned long elapsed = millis() - menuBounceStartedAt;
-  drawMenuCard(menuItems[state.menuSelection], rowY, true);
-  drawBouncingSelection(rowY + 2, 8, SCREEN_W - 16, 25, 14, elapsed);
-  if (elapsed >= TftDisplay::DISPLAY_TRANSITION_MS) menuBounceActive = false;
 }
 
 uint16_t interpolateColor(uint16_t from, uint16_t to, float amount) {
@@ -2025,12 +2067,14 @@ void TftDisplay::draw(DisplayScene scene,
     transitionFromTitle =
         languageChanged ? transitionToTitle : lastTransitionTitle;
     transitionStartedAt = now;
-    transitionActive = !languageChanged;
+    transitionActive =
+        !languageChanged && scene != DisplayScene::FunctionMenu;
     lastTransitionTitle = transitionToTitle;
   }
-  if ((sceneChanged || selectionChanged) &&
-      (scene == DisplayScene::FunctionMenu ||
-       scene == DisplayScene::MapTypeMenu ||
+  if (scene == DisplayScene::FunctionMenu) {
+    menuBounceActive = false;
+  } else if ((sceneChanged || selectionChanged) &&
+      (scene == DisplayScene::MapTypeMenu ||
        scene == DisplayScene::LanguageMenu ||
        scene == DisplayScene::LanguageConfirm)) {
     menuBounceStartedAt = now;

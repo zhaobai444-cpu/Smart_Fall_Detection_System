@@ -69,6 +69,7 @@ static constexpr unsigned long WEATHER_REFRESH_INTERVAL_MS = 600000;
 static constexpr unsigned long WEATHER_RETRY_INTERVAL_MS = 15000;
 static constexpr unsigned long WEATHER_TASK_RETRY_INTERVAL_MS = 5000;
 static constexpr unsigned long WEATHER_HTTP_TIMEOUT_MS = 8000;
+static constexpr unsigned long WEATHER_BLE_PAUSE_TIMEOUT_MS = 3000;
 static constexpr size_t WEATHER_MAX_RESPONSE_BYTES = 2304;
 static constexpr unsigned long MPU_RETRY_INTERVAL_MS = 5000;
 static constexpr uint8_t MPU_READ_FAILURE_LIMIT = 3;
@@ -76,7 +77,7 @@ static constexpr uint8_t MPU_READ_FAILURE_LIMIT = 3;
 static constexpr size_t WEATHER_TLS_MIN_BLOCK_BYTES = 33 * 1024;
 static constexpr unsigned long WIFI_STARTUP_HOME_DELAY_MS = 3000;
 static constexpr uint8_t BLE_LOG_CHUNK_SIZE = 20;
-static constexpr uint8_t BLE_LOG_QUEUE_DEPTH = 8;
+static constexpr uint8_t BLE_LOG_QUEUE_DEPTH = 32;
 using OledScene = TftDisplay::DisplayScene;
 using TftDisplay::DISPLAY_FRAME_INTERVAL_MS;
 using TftDisplay::DISPLAY_TRANSIENT_SCENE_MS;
@@ -94,6 +95,14 @@ static constexpr float FALL_IMPACT_G = 3.5f;
 static constexpr uint8_t FALL_IMPACT_CONFIRM_SAMPLES = 3;
 static constexpr unsigned long BLE_UPDATE_INTERVAL_MS = 100;
 static constexpr unsigned long MPU_SAMPLE_INTERVAL_MS = 20;
+static constexpr uint8_t MOTION_WINDOW_SAMPLES = 50;
+static constexpr float MOTION_WALK_STD_MIN_G = 0.2f;
+static constexpr float MOTION_UNSTEADY_STD_MIN_G = 0.5f;
+static constexpr float MOTION_RUN_STD_MIN_G = 0.8f;
+static constexpr float MOTION_UNSTEADY_GYRO_RMS_MIN_DPS = 45.0f;
+static constexpr float MOTION_FALL_DELTA_PITCH_MIN_DEG = 60.0f;
+static constexpr float MOTION_FALL_PEAK_TO_PEAK_MIN_G = 1.5f;
+static constexpr uint32_t MOTION_BLE_CAPTURE_DURATION_MS = 10000;
 static constexpr uint8_t OLED_SDA_PIN = 21;
 static constexpr uint8_t OLED_SCL_PIN = 22;
 static constexpr uint8_t MPU_SDA_PIN = 5;
@@ -163,6 +172,7 @@ bool sensorTaskStarted = false;
 bool bleStarted = false;
 bool bleAdvertisingStarted = false;
 bool gpsLocationValid = false;
+bool bleWasStartedBeforeWeather = false;
 esp_reset_reason_t lastResetReason = ESP_RST_UNKNOWN;
 std::atomic<bool> alarmTriggered(false);
 bool aioSetupNoticeShown = false;
@@ -176,6 +186,16 @@ std::atomic<bool> pendingSensorFallNotice(false);
 std::atomic<bool> pendingWeatherRefresh(false);
 std::atomic<bool> weatherFetchFailed(false);
 std::atomic<bool> weatherRequestInProgress(false);
+std::atomic<bool> weatherBlePauseRequested(false);
+std::atomic<bool> weatherBlePaused(false);
+std::atomic<uint8_t> motionCaptureLabel(0);
+std::atomic<uint32_t> motionCaptureGeneration(0);
+std::atomic<uint32_t> motionCaptureDeadline(0);
+std::atomic<bool> motionCaptureTimed(false);
+std::atomic<uint8_t> pendingMotionCaptureStartedLabel(0);
+std::atomic<uint8_t> pendingMotionCaptureCompletedLabel(0);
+std::atomic<bool> pendingMotionCaptureStopped(false);
+std::atomic<bool> pendingMotionCaptureBusy(false);
 std::atomic<int> weatherLastErrorCode(0);
 std::atomic<TftDisplay::WeatherFailureStage> weatherFailureStage(
     TftDisplay::WeatherFailureStage::None);
@@ -200,6 +220,27 @@ struct MpuReading {
   float rotationZDegreesPerSecond = 0;
   float temperatureCelsius = 0;
 };
+struct MotionWindowSample {
+  float accelerationMagnitudeG = 0;
+  float gyroEnergy = 0;
+  float pitchDegrees = 0;
+};
+struct MotionFeatures {
+  float stdAccG = 0;
+  float gyroEnergy = 0;
+  float deltaPitchDegrees = 0;
+  float peakToPeakG = 0;
+};
+enum class MotionDataLabel : uint8_t {
+  None,
+  LowMotion,
+  Walking,
+  Unsteady,
+  Running,
+  FallSimulation
+};
+const char* motionDataLabelName(MotionDataLabel label);
+MotionDataLabel parseMotionDataLabel(const char* label);
 MpuReading latestMpuReading;
 portMUX_TYPE mpuReadingMux = portMUX_INITIALIZER_UNLOCKED;
 struct GpsReading {
@@ -219,7 +260,8 @@ enum class BuzzerSignal : uint8_t {
   None,
   Boot,
   GpsAcquired,
-  WifiConnected
+  WifiConnected,
+  DataCaptureComplete
 };
 
 OledScene oledScene = OledScene::Startup;
@@ -886,8 +928,20 @@ void weatherFetchTask(void*) {
     weatherLastErrorCode.store(0);
     weatherFailureStage.store(TftDisplay::WeatherFailureStage::None);
     weatherRequestInProgress.store(true);
-    lastFetchSucceeded = fetchWeather(location.latitude, location.longitude,
-                                      reading, responseCode);
+    weatherBlePauseRequested.store(true);
+    const unsigned long blePauseStartedAt = millis();
+    while (!weatherBlePaused.load() &&
+           millis() - blePauseStartedAt < WEATHER_BLE_PAUSE_TIMEOUT_MS) {
+      vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    if (weatherBlePaused.load()) {
+      lastFetchSucceeded = fetchWeather(location.latitude, location.longitude,
+                                        reading, responseCode);
+    } else {
+      weatherBlePauseRequested.store(false);
+      weatherFailureStage.store(TftDisplay::WeatherFailureStage::Memory);
+      responseCode = -32002;
+    }
     weatherRequestInProgress.store(false);
     lastAttempt = millis();
     Serial.printf(
@@ -956,6 +1010,13 @@ class FallBleServerCallbacks : public BLEServerCallbacks {
 
   void onDisconnect(BLEServer*) override {
     bleClientConnected.store(false);
+    if (motionCaptureTimed.exchange(false)) {
+      motionCaptureDeadline.store(0);
+      motionCaptureLabel.store(static_cast<uint8_t>(MotionDataLabel::None));
+      motionCaptureGeneration.fetch_add(1);
+      pendingMotionCaptureStopped.store(true);
+    }
+    if (weatherBlePauseRequested.load()) return;
     if (bleLogQueue != nullptr) xQueueReset(bleLogQueue);
     BLEAdvertising* advertising = BLEDevice::getAdvertising();
     if (!advertising) {
@@ -991,6 +1052,35 @@ class FallBleCommandCallbacks : public BLECharacteristicCallbacks {
       pendingSosCommand.store(true);
     } else if (len == 5 && memcmp(data, "CLEAR", 5) == 0) {
       pendingClearCommand.store(true);
+    } else if (len > 7 && memcmp(data, "SAMPLE,", 7) == 0) {
+      char labelText[24] = {};
+      const size_t labelLength = len - 7;
+      if (labelLength >= sizeof(labelText)) {
+        pendingMotionCaptureBusy.store(true);
+        return;
+      }
+      memcpy(labelText, data + 7, labelLength);
+      if (strcmp(labelText, "STOP") == 0) {
+        motionCaptureTimed.store(false);
+        motionCaptureDeadline.store(0);
+        motionCaptureLabel.store(
+            static_cast<uint8_t>(MotionDataLabel::None));
+        motionCaptureGeneration.fetch_add(1);
+        pendingMotionCaptureStopped.store(true);
+        return;
+      }
+      const MotionDataLabel label = parseMotionDataLabel(labelText);
+      if (label == MotionDataLabel::None ||
+          motionCaptureLabel.load() !=
+              static_cast<uint8_t>(MotionDataLabel::None)) {
+        pendingMotionCaptureBusy.store(true);
+        return;
+      }
+      motionCaptureDeadline.store(millis() + MOTION_BLE_CAPTURE_DURATION_MS);
+      motionCaptureTimed.store(true);
+      motionCaptureLabel.store(static_cast<uint8_t>(label));
+      motionCaptureGeneration.fetch_add(1);
+      pendingMotionCaptureStartedLabel.store(static_cast<uint8_t>(label));
     }
   }
 };
@@ -1147,6 +1237,47 @@ void startBleAdvertising() {
   Serial.println(F("BLE 廣播啟動要求已送出。"));
 }
 
+void serviceWeatherBlePause() {
+  if (weatherBlePauseRequested.load() && !weatherBlePaused.load()) {
+    bleWasStartedBeforeWeather = bleStarted;
+    if (bleStarted) {
+      Serial.println(F("[BLE] 暫停 BLE，釋放記憶體以進行天氣 HTTPS 請求。"));
+      bleClientConnected.store(false);
+      bleAdvertisingStarted = false;
+      bleStarted = false;
+      if (bleLogQueue != nullptr) {
+        vQueueDelete(bleLogQueue);
+        bleLogQueue = nullptr;
+      }
+      BLEDevice::deinit(false);
+      bleServer = nullptr;
+      bleDataCharacteristic = nullptr;
+      bleCommandCharacteristic = nullptr;
+      bleLogCharacteristic = nullptr;
+      reportMemorySnapshot("BLE paused for weather HTTPS");
+    }
+    weatherBlePaused.store(true);
+    return;
+  }
+
+  if (!weatherBlePaused.load() || weatherRequestInProgress.load()) return;
+
+  if (bleWasStartedBeforeWeather) {
+    BLEDevice::init(BLE_DEVICE_NAME);
+    esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_DEFAULT, ESP_PWR_LVL_N0);
+    BLEDevice::setMTU(64);
+    lastBleAdvertisingAttempt = 0;
+    startBleServer();
+    weatherBlePauseRequested.store(false);
+    startBleAdvertising();
+    Serial.println(F("[BLE] 天氣請求完成，BLE 已恢復廣播。"));
+  }
+
+  bleWasStartedBeforeWeather = false;
+  weatherBlePauseRequested.store(false);
+  weatherBlePaused.store(false);
+}
+
 void updateBleData() {
   if (!bleDataCharacteristic) return;
 
@@ -1241,10 +1372,172 @@ void configureMpu() {
   mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
 }
 
+MotionFeatures extractMotionFeatures(
+    const MotionWindowSample samples[MOTION_WINDOW_SAMPLES],
+    uint8_t oldestIndex) {
+  MotionFeatures features;
+  float sumAcceleration = 0;
+  float sumAccelerationSquared = 0;
+  float sumGyroEnergy = 0;
+  float minimumAcceleration = samples[oldestIndex].accelerationMagnitudeG;
+  float maximumAcceleration = minimumAcceleration;
+
+  for (uint8_t offset = 0; offset < MOTION_WINDOW_SAMPLES; ++offset) {
+    const uint8_t index =
+        (oldestIndex + offset) % MOTION_WINDOW_SAMPLES;
+    const float acceleration = samples[index].accelerationMagnitudeG;
+    sumAcceleration += acceleration;
+    sumAccelerationSquared += acceleration * acceleration;
+    sumGyroEnergy += samples[index].gyroEnergy;
+    if (acceleration < minimumAcceleration) minimumAcceleration = acceleration;
+    if (acceleration > maximumAcceleration) maximumAcceleration = acceleration;
+  }
+
+  const float meanAcceleration = sumAcceleration / MOTION_WINDOW_SAMPLES;
+  const float variance = fmaxf(
+      0.0f, sumAccelerationSquared / MOTION_WINDOW_SAMPLES -
+                meanAcceleration * meanAcceleration);
+  const uint8_t newestIndex =
+      (oldestIndex + MOTION_WINDOW_SAMPLES - 1) % MOTION_WINDOW_SAMPLES;
+  features.stdAccG = sqrtf(variance);
+  features.gyroEnergy = sumGyroEnergy / MOTION_WINDOW_SAMPLES;
+  features.deltaPitchDegrees =
+      samples[newestIndex].pitchDegrees - samples[oldestIndex].pitchDegrees;
+  if (features.deltaPitchDegrees > 180.0f) {
+    features.deltaPitchDegrees -= 360.0f;
+  } else if (features.deltaPitchDegrees < -180.0f) {
+    features.deltaPitchDegrees += 360.0f;
+  }
+  features.peakToPeakG = maximumAcceleration - minimumAcceleration;
+  return features;
+}
+
+const char* classifyMotion(const MotionFeatures& features) {
+  const float gyroRms = sqrtf(fmaxf(features.gyroEnergy, 0.0f));
+  if (fabsf(features.deltaPitchDegrees) >=
+          MOTION_FALL_DELTA_PITCH_MIN_DEG &&
+      features.peakToPeakG >= MOTION_FALL_PEAK_TO_PEAK_MIN_G &&
+      gyroRms >= MOTION_UNSTEADY_GYRO_RMS_MIN_DPS) {
+    return "FALL_CANDIDATE";
+  }
+  if (features.stdAccG >= MOTION_RUN_STD_MIN_G) return "RUNNING";
+  if (features.stdAccG >= MOTION_UNSTEADY_STD_MIN_G ||
+      gyroRms >= MOTION_UNSTEADY_GYRO_RMS_MIN_DPS) {
+    return "UNSTEADY";
+  }
+  if (features.stdAccG >= MOTION_WALK_STD_MIN_G) return "WALKING";
+  return "LOW_MOTION";
+}
+
+const char* motionDataLabelName(MotionDataLabel label) {
+  switch (label) {
+    case MotionDataLabel::LowMotion: return "LOW_MOTION";
+    case MotionDataLabel::Walking: return "WALKING";
+    case MotionDataLabel::Unsteady: return "UNSTEADY";
+    case MotionDataLabel::Running: return "RUNNING";
+    case MotionDataLabel::FallSimulation: return "FALL_SIM";
+    default: return "NONE";
+  }
+}
+
+MotionDataLabel parseMotionDataLabel(const char* label) {
+  if (strcmp(label, "LOW_MOTION") == 0) return MotionDataLabel::LowMotion;
+  if (strcmp(label, "WALKING") == 0) return MotionDataLabel::Walking;
+  if (strcmp(label, "UNSTEADY") == 0) return MotionDataLabel::Unsteady;
+  if (strcmp(label, "RUNNING") == 0) return MotionDataLabel::Running;
+  if (strcmp(label, "FALL_SIM") == 0) return MotionDataLabel::FallSimulation;
+  return MotionDataLabel::None;
+}
+
+void processMotionCaptureSerial() {
+  static char command[32] = {};
+  static size_t commandLength = 0;
+  static bool commandOverflow = false;
+
+  while (Serial.available() > 0) {
+    const int value = Serial.read();
+    if (value == '\r') continue;
+    if (value != '\n') {
+      if (commandLength + 1 < sizeof(command)) {
+        command[commandLength++] = static_cast<char>(value);
+      } else {
+        commandOverflow = true;
+      }
+      continue;
+    }
+
+    command[commandLength] = '\0';
+    if (commandOverflow) {
+      Serial.println(F("[Dataset] Command too long; send HELP."));
+    } else if (strcmp(command, "HELP") == 0) {
+      Serial.println(F("[Dataset] Commands: LABEL=LOW_MOTION, LABEL=WALKING, "
+                       "LABEL=UNSTEADY, LABEL=RUNNING, LABEL=FALL_SIM, STOP"));
+    } else if (strcmp(command, "STOP") == 0) {
+      motionCaptureTimed.store(false);
+      motionCaptureDeadline.store(0);
+      motionCaptureLabel.store(
+          static_cast<uint8_t>(MotionDataLabel::None));
+      motionCaptureGeneration.fetch_add(1);
+      pendingMotionCaptureStopped.store(true);
+      Serial.println(F("[Dataset] Capture stopped."));
+    } else if (strncmp(command, "LABEL=", 6) == 0) {
+      const MotionDataLabel label = parseMotionDataLabel(command + 6);
+      if (label == MotionDataLabel::None) {
+        Serial.println(F("[Dataset] Unknown label; send HELP."));
+      } else {
+        motionCaptureTimed.store(false);
+        motionCaptureDeadline.store(0);
+        motionCaptureLabel.store(static_cast<uint8_t>(label));
+        motionCaptureGeneration.fetch_add(1);
+        Serial.printf("[Dataset] Recording label=%s\n",
+                      motionDataLabelName(label));
+        Serial.println(F("#DATA,ms,label,rule_class,std_acc_g,"
+                         "gyro_energy_dps2,delta_pitch_deg,peak_to_peak_g"));
+      }
+    } else if (commandLength > 0) {
+      Serial.println(F("[Dataset] Unknown command; send HELP."));
+    }
+
+    commandLength = 0;
+    commandOverflow = false;
+  }
+}
+
 void readFallSensor() {
   static uint8_t consecutiveImpactSamples = 0;
   static uint8_t consecutiveReadFailures = 0;
   static unsigned long nextMpuRetryAt = 0;
+  static MotionWindowSample motionWindow[MOTION_WINDOW_SAMPLES] = {};
+  static uint8_t motionWindowIndex = 0;
+  static uint8_t motionWindowCount = 0;
+  static unsigned long lastMotionLogAt = 0;
+  static uint32_t lastCaptureGeneration = 0;
+  static MotionDataLabel activeMotionLabel = MotionDataLabel::None;
+
+  const uint32_t captureGeneration = motionCaptureGeneration.load();
+  if (captureGeneration != lastCaptureGeneration) {
+    lastCaptureGeneration = captureGeneration;
+    activeMotionLabel = static_cast<MotionDataLabel>(
+        motionCaptureLabel.load());
+    motionWindowIndex = 0;
+    motionWindowCount = 0;
+    lastMotionLogAt = millis();
+  }
+  const uint32_t captureDeadline = motionCaptureDeadline.load();
+  if (activeMotionLabel != MotionDataLabel::None &&
+      motionCaptureTimed.load() &&
+      static_cast<int32_t>(millis() - captureDeadline) >= 0) {
+    pendingMotionCaptureCompletedLabel.store(
+        static_cast<uint8_t>(activeMotionLabel));
+    motionCaptureTimed.store(false);
+    motionCaptureLabel.store(static_cast<uint8_t>(MotionDataLabel::None));
+    motionCaptureDeadline.store(0);
+    motionCaptureGeneration.fetch_add(1);
+    activeMotionLabel = MotionDataLabel::None;
+    motionWindowIndex = 0;
+    motionWindowCount = 0;
+    lastMotionLogAt = millis();
+  }
 
   if (!mpuReady.load()) {
     if (nextMpuRetryAt != 0 &&
@@ -1266,6 +1559,8 @@ void readFallSensor() {
   MpuReading reading;
   if (!readMpu6050Reading(reading)) {
     consecutiveImpactSamples = 0;
+    motionWindowIndex = 0;
+    motionWindowCount = 0;
     if (consecutiveReadFailures < MPU_READ_FAILURE_LIMIT) {
       ++consecutiveReadFailures;
     }
@@ -1282,6 +1577,48 @@ void readFallSensor() {
   const float totalG = sqrtf(reading.accelerationXG * reading.accelerationXG +
                              reading.accelerationYG * reading.accelerationYG +
                              reading.accelerationZG * reading.accelerationZG);
+  const float pitchDegrees =
+      atan2f(reading.accelerationXG,
+             sqrtf(reading.accelerationYG * reading.accelerationYG +
+                   reading.accelerationZG * reading.accelerationZG)) *
+      57.2957795f;
+  const float gyroEnergy =
+      reading.rotationXDegreesPerSecond *
+          reading.rotationXDegreesPerSecond +
+      reading.rotationYDegreesPerSecond *
+          reading.rotationYDegreesPerSecond +
+      reading.rotationZDegreesPerSecond *
+          reading.rotationZDegreesPerSecond;
+  motionWindow[motionWindowIndex].accelerationMagnitudeG = totalG;
+  motionWindow[motionWindowIndex].gyroEnergy = gyroEnergy;
+  motionWindow[motionWindowIndex].pitchDegrees = pitchDegrees;
+  motionWindowIndex = (motionWindowIndex + 1) % MOTION_WINDOW_SAMPLES;
+  if (motionWindowCount < MOTION_WINDOW_SAMPLES) ++motionWindowCount;
+
+  if (motionWindowCount == MOTION_WINDOW_SAMPLES &&
+      millis() - lastMotionLogAt >= 1000) {
+    const MotionFeatures features =
+        extractMotionFeatures(motionWindow, motionWindowIndex);
+    if (activeMotionLabel == MotionDataLabel::None) {
+      Serial.printf(
+          "[Motion] class=%s std_acc=%.3f g gyro_energy=%.1f dps^2 "
+          "delta_pitch=%.1f deg peak_to_peak=%.2f g\n",
+          classifyMotion(features), features.stdAccG, features.gyroEnergy,
+          features.deltaPitchDegrees, features.peakToPeakG);
+    } else {
+      char dataRow[128];
+      snprintf(dataRow, sizeof(dataRow),
+               "DATA,%lu,%s,%s,%.3f,%.1f,%.1f,%.2f",
+               static_cast<unsigned long>(millis()),
+               motionDataLabelName(activeMotionLabel),
+               classifyMotion(features), features.stdAccG,
+               features.gyroEnergy, features.deltaPitchDegrees,
+               features.peakToPeakG);
+      logMessage(String(dataRow));
+    }
+    lastMotionLogAt = millis();
+  }
+
   if (totalG > FALL_IMPACT_G) {
     if (consecutiveImpactSamples < FALL_IMPACT_CONFIRM_SAMPLES) {
       ++consecutiveImpactSamples;
@@ -1343,8 +1680,13 @@ void updateBuzzerSignal() {
 
   const bool isGpsSignal = buzzerSignal == BuzzerSignal::GpsAcquired;
   const bool isWifiSignal = buzzerSignal == BuzzerSignal::WifiConnected;
-  const unsigned long stepDuration = isWifiSignal ? 120 : isGpsSignal ? 80 : 150;
-  const uint8_t stepCount = isWifiSignal ? 6 : 3;
+  const bool isCaptureComplete =
+      buzzerSignal == BuzzerSignal::DataCaptureComplete;
+  const unsigned long stepDuration =
+      isWifiSignal ? 120
+                   : isGpsSignal ? 80 : isCaptureComplete ? 220 : 150;
+  const uint8_t stepCount =
+      isWifiSignal ? 6 : isCaptureComplete ? 1 : 3;
   if (millis() - buzzerSignalStepStartedAt >= stepDuration) {
     ++buzzerSignalStep;
     buzzerSignalStepStartedAt = millis();
@@ -3066,6 +3408,34 @@ if (now - lastHeapReport >= 10000) {
 }
 void loop() {
   static bool prevBleConnected = false;
+  serviceWeatherBlePause();
+  processMotionCaptureSerial();
+  const MotionDataLabel startedCaptureLabel =
+      static_cast<MotionDataLabel>(
+          pendingMotionCaptureStartedLabel.exchange(0));
+  if (startedCaptureLabel != MotionDataLabel::None) {
+    char startedMessage[64];
+    snprintf(startedMessage, sizeof(startedMessage),
+             "CAPTURE_STARTED,%s,%u",
+             motionDataLabelName(startedCaptureLabel),
+             static_cast<unsigned>(MOTION_BLE_CAPTURE_DURATION_MS / 1000));
+    logMessage(String(startedMessage));
+  }
+  if (pendingMotionCaptureBusy.exchange(false)) {
+    logMessage(F("CAPTURE_BUSY"));
+  }
+  if (pendingMotionCaptureStopped.exchange(false)) {
+    logMessage(F("CAPTURE_STOPPED"));
+  }
+  const MotionDataLabel completedCaptureLabel =
+      static_cast<MotionDataLabel>(
+          pendingMotionCaptureCompletedLabel.exchange(0));
+  if (completedCaptureLabel != MotionDataLabel::None) {
+    beginBuzzerSignal(BuzzerSignal::DataCaptureComplete);
+    String completedMessage = "CAPTURE_DONE,";
+    completedMessage += motionDataLabelName(completedCaptureLabel);
+    logMessage(completedMessage);
+  }
   const bool nowBleConnected = bleClientConnected.load();
   if (nowBleConnected && !prevBleConnected) {
     sendBleStatusSnapshot();
